@@ -2369,7 +2369,7 @@ mod tests {
     fn retry_after_park_clears_when_the_weekly_quota_is_replenished() {
         let resets = NOW_SECS + 30 * 3600;
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
-        state.record_usage(&id("a"), &usage(Some(reading(1.0, resets))), now());
+        state.record_usage(&id("a"), &usage(None, Some(reading(1.0, resets))), now());
         state.record_429(
             &id("a"),
             Some(Duration::from_secs(30 * 3600)),
@@ -2378,14 +2378,14 @@ mod tests {
         // Still exhausted on the next poll: the park holds.
         state.record_usage(
             &id("a"),
-            &usage(Some(reading(1.0, resets))),
+            &usage(None, Some(reading(1.0, resets))),
             at(NOW_SECS + 60),
         );
         assert!(state.accounts[0].cooldown_until.is_some(), "still spent");
         // The reset / purchase lands: 100% used -> 0% used.
         state.record_usage(
             &id("a"),
-            &usage(Some(reading(0.0, resets))),
+            &usage(None, Some(reading(0.0, resets))),
             at(NOW_SECS + 120),
         );
         let acct = &state.accounts[0];
@@ -2424,12 +2424,12 @@ mod tests {
     fn retry_after_park_holds_while_the_weekly_reading_does_not_fall() {
         let resets = NOW_SECS + 3 * 86_400;
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
-        state.record_usage(&id("a"), &usage(Some(reading(0.20, resets))), now());
+        state.record_usage(&id("a"), &usage(None, Some(reading(0.20, resets))), now());
         state.record_429(&id("a"), Some(Duration::from_secs(7200)), now());
         for (step, util) in [(60, 0.20), (120, 0.21), (180, 0.15)] {
             state.record_usage(
                 &id("a"),
-                &usage(Some(reading(util, resets))),
+                &usage(None, Some(reading(util, resets))),
                 at(NOW_SECS + step),
             );
             assert!(
@@ -2446,14 +2446,14 @@ mod tests {
         let resets = NOW_SECS + 86_400;
         let parked_at = |util: f64| {
             let mut state = PoolState::from_accounts(&[oauth_account("a")]);
-            state.record_usage(&id("a"), &usage(Some(reading(util, resets))), now());
+            state.record_usage(&id("a"), &usage(None, Some(reading(util, resets))), now());
             state.record_429(&id("a"), Some(Duration::from_secs(3600)), now());
             state
         };
         let mut state = parked_at(1.0);
         state.record_usage(
             &id("a"),
-            &usage(Some(reading(1.0 - REPLENISH_MIN_DROP, resets))),
+            &usage(None, Some(reading(1.0 - REPLENISH_MIN_DROP, resets))),
             at(NOW_SECS + 60),
         );
         assert!(
@@ -2463,7 +2463,7 @@ mod tests {
         let mut state = parked_at(1.2);
         state.record_usage(
             &id("a"),
-            &usage(Some(reading(1.0, resets))),
+            &usage(None, Some(reading(1.0, resets))),
             at(NOW_SECS + 60),
         );
         assert!(
@@ -2478,11 +2478,11 @@ mod tests {
     fn replenishment_must_be_newer_than_the_park() {
         let resets = NOW_SECS + 86_400;
         let mut state = PoolState::from_accounts(&[oauth_account("a")]);
-        state.record_usage(&id("a"), &usage(Some(reading(1.0, resets))), now());
+        state.record_usage(&id("a"), &usage(None, Some(reading(1.0, resets))), now());
         state.record_429(&id("a"), Some(Duration::from_secs(3600)), at(NOW_SECS + 10));
         state.record_usage(
             &id("a"),
-            &usage(Some(reading(0.0, resets))),
+            &usage(None, Some(reading(0.0, resets))),
             at(NOW_SECS + 10),
         );
         assert!(state.accounts[0].cooldown_until.is_some());
@@ -2496,7 +2496,7 @@ mod tests {
         let resets = NOW_SECS + 86_400;
         let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
         for name in ["a", "b"] {
-            pool.record_usage(&id(name), &usage(Some(reading(0.20, resets))), now());
+            pool.record_usage(&id(name), &usage(None, Some(reading(0.20, resets))), now());
             pool.record_429(&id(name), Some(Duration::from_secs(7200)), now());
         }
         let fp = pool.fingerprint(&id("a")).expect("a exists");

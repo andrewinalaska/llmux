@@ -2401,6 +2401,7 @@ fn seed_twenty_percent(pool: &AccountPool, name: &str) {
     pool.record_usage(
         &AccountId(name.to_string()),
         &UsageSnapshot {
+            five_hour: None,
             seven_day: Some(WindowReading {
                 utilization: 0.20,
                 resets_at: SystemTime::now() + Duration::from_secs(3 * 86_400),
