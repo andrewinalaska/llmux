@@ -4855,7 +4855,7 @@ mod tests {
         let models = body["models"].as_array().expect("models array");
         // 49 curated (15 claude + 20 codex + 4 grok + 10 openrouter) + 1
         // synthesized (grok-4.3 is out-of-catalog now).
-        assert_eq!(models.len(), 50);
+        assert_eq!(models.len(), 52);
 
         let by_id = |id: &str| {
             models
@@ -4895,9 +4895,32 @@ mod tests {
         assert_eq!(by_id("gpt-6.2-sol[1m]")["max_context"], 1_000_000);
         assert_eq!(
             by_id("gpt-6.2-astra[1m]")["aliases"],
-            serde_json::json!(["astra", "gpt-6.2"])
+            serde_json::json!(["gpt-6.2"])
         );
         assert_eq!(by_id("gpt-6.2-astra")["max_context"], 272_000);
+        // gpt-6.3-astra (2026-12-11): owns `astra`, lists `persistent`.
+        assert_eq!(
+            by_id("gpt-6.3-astra[1m]")["aliases"],
+            serde_json::json!(["astra", "gpt-6.3"])
+        );
+        assert_eq!(by_id("gpt-6.3-astra")["max_context"], 272_000);
+        assert_eq!(
+            by_id("gpt-6.3-astra")["efforts"],
+            serde_json::json!([
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ])
+        );
+        assert!(!by_id("gpt-6.2-astra")["efforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "persistent"));
         assert_eq!(by_id("gpt-6.2-astra[1m]")["max_context"], 1_000_000);
         assert_eq!(by_id("gpt-6-astra")["aliases"], serde_json::json!([]));
         assert_eq!(

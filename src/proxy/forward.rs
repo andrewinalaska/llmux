@@ -1768,7 +1768,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         input
                             .pointer("/reasoning/effort")
                             .and_then(serde_json::Value::as_str),
-                        Some("minimal" | "ultra")
+                        Some("minimal" | "ultra" | "persistent")
                     ) {
                         report.warnings.push("reasoning.effort");
                     }
@@ -2022,7 +2022,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         Some("minimal") => {
                             body["output_config"]["effort"] = serde_json::json!("low")
                         }
-                        Some("ultra") => body["output_config"]["effort"] = serde_json::json!("max"),
+                        Some("ultra" | "persistent") => {
+                            body["output_config"]["effort"] = serde_json::json!("max")
+                        }
                         _ => {}
                     }
                     if let Some(model) = body["model"].as_str() {

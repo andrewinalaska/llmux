@@ -111,6 +111,18 @@ const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// The full six-level menu, shared by `gpt-6.1-sol/terra`, `gpt-6-astra`,
 /// `gpt-6-sol` and `gpt-5.6-sol/terra`.
 const CODEX_EFFORTS_FULL: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+/// gpt-6.3-astra's menu: the full low..ultra set plus `persistent` ("Keep
+/// working on long-running tasks"), per the Codex CLI's models_cache
+/// (2026-12-11). No other model lists `persistent`.
+const CODEX_EFFORTS_ASTRA_63: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const CODEX_EFFORTS_LUNA: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS_GPT55: &[&str] = &["low", "medium", "high", "xhigh"];
 
@@ -531,6 +543,28 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
     // `astra` / `gpt-6.2` sit on the astra `[1m]` TWIN (the astra rule above).
     // Base rows carry the models.json figure, the twins the published 1M.
     // Not yet probed through the daemon.
+    // Generation 6.3 (Codex CLI models_cache, read 2026-12-11): `gpt-6.3-astra`
+    // (catalog priority 1, context_window 272000 / max 872000, default effort
+    // medium, text + image + audio input, API-supported) lists the six-level
+    // menu plus `persistent`. `astra` and the bare `gpt-6.3` MOVED to its `[1m]`
+    // twin (the astra rule above); `gpt-6.2-astra[1m]` keeps `gpt-6.2`, and
+    // gpt-6.2-astra stays reachable by full id. Base row carries the
+    // models.json figure, the twin the published 1M. Not yet probed through
+    // the daemon.
+    entries.push(codex_entry(
+        "gpt-6.3-astra[1m]",
+        "GPT-6.3-Astra [1M]",
+        CODEX_EFFORTS_ASTRA_63,
+        Some(1_000_000),
+        vec!["astra".into(), "gpt-6.3".into()],
+    ));
+    entries.push(codex_entry(
+        "gpt-6.3-astra",
+        "GPT-6.3-Astra",
+        CODEX_EFFORTS_ASTRA_63,
+        Some(272_000),
+        Vec::new(),
+    ));
     entries.push(codex_entry(
         "gpt-6.2-sol[1m]",
         "GPT-6.2-Sol [1M]",
@@ -550,7 +584,7 @@ pub fn catalog(grok_pin: &str, _codex_pin: &str, openrouter_pin: &str) -> Vec<Mo
         "GPT-6.2-Astra [1M]",
         CODEX_EFFORTS_FULL,
         Some(1_000_000),
-        vec!["astra".into(), "gpt-6.2".into()],
+        vec!["gpt-6.2".into()],
     ));
     entries.push(codex_entry(
         "gpt-6.2-astra",
@@ -836,9 +870,10 @@ mod tests {
         // gpt-6-luna pairs landed (2026-10-06); 41 before Haiku 5.5 (2026-10-08);
         // 43 after it; 42 after the claude-haiku-4-5 row was retired (2026-10-23);
         // 45 after claude-fable-5-2 + the gpt-6.1-terra pair (2026-11-10);
-        // 49 after the gpt-6.2-sol / gpt-6.2-astra pairs (2026-11-17).
+        // 49 after the gpt-6.2-sol / gpt-6.2-astra pairs (2026-11-17);
+        // 51 after the gpt-6.3-astra pair (2026-12-11).
         let entries = catalog("grok-4.7", "gpt-5.6-sol", "stealth/ox-alpha");
-        assert_eq!(entries.len(), 49);
+        assert_eq!(entries.len(), 51);
         let claude_ids: Vec<&str> = entries
             .iter()
             .filter(|e| e.group == "claude")
@@ -1281,7 +1316,7 @@ mod tests {
             "an operator who pins the suffixed id gets the alias there"
         );
         assert!(find(&pinned, "grok-4.7").aliases.is_empty());
-        assert_eq!(pinned.len(), 49, "a curated pin synthesizes no row");
+        assert_eq!(pinned.len(), 51, "a curated pin synthesizes no row");
 
         // An older curated row can be pinned too — the alias moves to it.
         let pinned = catalog("grok-4.6", "gpt-5.6-sol", "stealth/ox-alpha");
@@ -1335,7 +1370,7 @@ mod tests {
             ("grok-4.5", "grok-4.5"),
         ] {
             let entries = catalog(pin, "gpt-5.6-sol", "stealth/ox-alpha");
-            assert_eq!(entries.len(), 49, "pin {pin}");
+            assert_eq!(entries.len(), 51, "pin {pin}");
             let owners: Vec<&str> = entries
                 .iter()
                 .filter(|e| e.aliases.iter().any(|a| a == "grok"))
@@ -1350,7 +1385,7 @@ mod tests {
         // A pin outside the curated set (routable via provider passthrough)
         // gets exactly one synthesized owner of the "grok" alias.
         let entries = catalog("grok-code-fast-1", "gpt-5.6-sol", "stealth/ox-alpha");
-        assert_eq!(entries.len(), 50);
+        assert_eq!(entries.len(), 52);
         let owners: Vec<&ModelEntry> = entries
             .iter()
             .filter(|e| e.aliases.iter().any(|a| a == "grok"))
@@ -1377,7 +1412,7 @@ mod tests {
         // A known reasoner pinned outside the curated set still gets its effort
         // menu from the thinking-level lookup, even though metadata is null.
         let entries = catalog("grok-4.3", "gpt-5.6-sol", "stealth/ox-alpha");
-        assert_eq!(entries.len(), 50);
+        assert_eq!(entries.len(), 52);
         // All four curated rows survive an out-of-catalog pin.
         assert_eq!(find(&entries, "grok-4.7[1m]").max_context, Some(500_000));
         assert_eq!(find(&entries, "grok-4.7").max_context, Some(500_000));
@@ -1483,8 +1518,10 @@ mod tests {
             .map(|e| e.id.as_ref())
             .collect();
         assert_eq!(
-            &codex_ids[..8],
+            &codex_ids[..10],
             &[
+                "gpt-6.3-astra[1m]",
+                "gpt-6.3-astra",
                 "gpt-6.2-sol[1m]",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra[1m]",
@@ -1495,7 +1532,7 @@ mod tests {
                 "gpt-6.1-terra"
             ]
         );
-        assert_eq!(codex_ids.len(), 20);
+        assert_eq!(codex_ids.len(), 22);
         // Every codex alias has exactly one owner.
         let mut aliases: Vec<&str> = entries
             .iter()
@@ -1506,6 +1543,53 @@ mod tests {
         for pair in aliases.windows(2) {
             assert_ne!(pair[0], pair[1], "duplicate codex alias {:?}", pair[0]);
         }
+    }
+
+    #[test]
+    fn gpt_6_3_astra_owns_astra_and_lists_the_persistent_effort() {
+        // Codex CLI models_cache, read 2026-12-11: gpt-6.3-astra lists
+        // low..ultra + `persistent`, context_window 272000. `astra` / `gpt-6.3`
+        // sit on its `[1m]` twin; gpt-6.2-astra stays selectable by full id.
+        let entries = catalog("grok-4.7", "gpt-5.6-sol", "stealth/ox-alpha");
+        let want: &[&str] = &[
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ];
+        let base = find(&entries, "gpt-6.3-astra");
+        assert_eq!(base.name, "GPT-6.3-Astra");
+        assert!(base.aliases.is_empty());
+        assert_eq!(base.max_context, Some(272_000));
+        assert_eq!(base.efforts, want);
+        let twin = find(&entries, "gpt-6.3-astra[1m]");
+        assert_eq!(twin.name, "GPT-6.3-Astra [1M]");
+        assert_eq!(
+            twin.aliases,
+            vec!["astra".to_string(), "gpt-6.3".to_string()]
+        );
+        assert_eq!(twin.max_context, Some(1_000_000));
+        assert_eq!(twin.efforts, want);
+        // `persistent` is listed by 6.3-astra and by no other row.
+        let owners: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.efforts.contains(&"persistent"))
+            .map(|e| e.id.as_ref())
+            .collect();
+        assert_eq!(owners, vec!["gpt-6.3-astra[1m]", "gpt-6.3-astra"]);
+        // Single owner for the moved alias.
+        let astra_owners: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.aliases.iter().any(|a| a == "astra"))
+            .map(|e| e.id.as_ref())
+            .collect();
+        assert_eq!(astra_owners, vec!["gpt-6.3-astra[1m]"]);
+        // 6.2 stays reachable.
+        let _ = find(&entries, "gpt-6.2-astra");
+        let _ = find(&entries, "gpt-6.2-astra[1m]");
     }
 
     #[test]
@@ -1529,10 +1613,8 @@ mod tests {
         assert_eq!(astra.max_context, Some(272_000));
         assert_eq!(astra.efforts, CODEX_EFFORTS_FULL);
         let astra_twin = find(&entries, "gpt-6.2-astra[1m]");
-        assert_eq!(
-            astra_twin.aliases,
-            vec!["astra".to_string(), "gpt-6.2".to_string()]
-        );
+        // `astra` moved on to gpt-6.3-astra[1m] (2026-12-11).
+        assert_eq!(astra_twin.aliases, vec!["gpt-6.2".to_string()]);
         assert_eq!(astra_twin.max_context, Some(1_000_000));
         // Older tiers keep their rows (OpenAI has not retired them).
         for id in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol"] {

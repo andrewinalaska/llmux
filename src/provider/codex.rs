@@ -333,6 +333,11 @@ const PASSTHROUGH_MODELS: &[&str] = &[
     // through the daemon: the live probe follows the install.
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    // gpt-6.3-astra (2026-12-11; the Codex CLI's models_cache lists it with
+    // supported_in_api, low..ultra + `persistent`, default effort medium, text +
+    // image + audio input, context 272000 / max 872000). Not yet probed
+    // through the daemon.
+    "gpt-6.3-astra",
 ];
 
 /// Bare variant aliases → the NEWEST generation that ships that variant.
@@ -348,11 +353,14 @@ const PASSTHROUGH_MODELS: &[&str] = &[
 /// 2026-11-17: `sol` → `gpt-6.2-sol` and `astra` → `gpt-6.2-astra`
 /// (models.json: sol priority 1, astra priority 2; both low..ultra, default
 /// effort low). `gpt-6.1-sol` / `gpt-6-astra` stay reachable by full id.
+///
+/// 2026-12-11: `astra` → `gpt-6.3-astra` (Codex CLI models_cache: priority 1).
+/// `gpt-6.2-astra` stays reachable by full id and by the bare `gpt-6.2`.
 const VARIANT_ALIASES: &[(&str, &str)] = &[
     ("sol", "gpt-6.2-sol"),
     ("terra", "gpt-6.1-terra"),
     ("luna", "gpt-6-luna"),
-    ("astra", "gpt-6.2-astra"),
+    ("astra", "gpt-6.3-astra"),
 ];
 
 /// Bare generation ids are rejected upstream ("model not available for this
@@ -362,6 +370,7 @@ const GENERATION_ALIASES: &[(&str, &str)] = &[
     ("gpt-6", "gpt-6-astra"),
     ("gpt-6.1", "gpt-6.1-sol"),
     ("gpt-6.2", "gpt-6.2-astra"),
+    ("gpt-6.3", "gpt-6.3-astra"),
 ];
 
 /// The bare generation-6 id (kept named for [`supports_extended_efforts`]).
@@ -414,7 +423,15 @@ fn resolve_upstream_model(requested: Option<&str>, pinned: &str) -> String {
 /// a client but never sent: the clamp in [`resolve_reasoning_effort`] lands it
 /// as `max`, the backend's strongest wire value.
 const CODEX_EFFORT_VALUES: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 /// Returns true when `model` belongs to a family that natively supports the
@@ -438,6 +455,17 @@ fn supports_extended_efforts(model: &str) -> bool {
         || m.starts_with("gpt-6.1-")
         || m == "gpt-6.2"
         || m.starts_with("gpt-6.2-")
+        || m == "gpt-6.3"
+        || m.starts_with("gpt-6.3-")
+}
+
+/// Models that list the `persistent` reasoning effort (Codex CLI models_cache,
+/// 2026-12-11: `gpt-6.3-astra` lists low..ultra + `persistent`, "Keep working
+/// on long-running tasks"). Deliberately an exact-id gate, not a generation
+/// prefix: no other model lists it, so on every other model `persistent` is
+/// not a valid value and is ignored like any unknown effort.
+fn supports_persistent_effort(model: &str) -> bool {
+    model.eq_ignore_ascii_case("gpt-6.3-astra")
 }
 
 /// Per-request reasoning effort: a CONFIGURED shape effort (dashboard `e`
@@ -457,32 +485,42 @@ fn resolve_reasoning_effort(
     shape_effort: Option<&str>,
     upstream_model: &str,
 ) -> Option<String> {
-    let clamp = |e: String| {
-        if (e == "max" || e == "ultra") && !supports_extended_efforts(upstream_model) {
-            "xhigh".to_string()
-        } else if e == "ultra" {
-            // `ultra` is a selection, not a wire value. The catalog lists it for
-            // the sol / terra / astra tiers (not luna), but the codex backend
-            // takes none..max only — probed 2026-11-02 on gpt-6-astra,
-            // gpt-6.1-sol and gpt-5.6-terra: 400 "Invalid value: 'ultra'.
-            // Supported values are: 'none', 'minimal', 'low', 'medium', 'high',
-            // 'xhigh', and 'max'". The codex CLI resolves it before sending too
-            // (openai/codex protocol/src/openai_models/reasoning_effort.rs: the
-            // model's multi-agent effort, else max), because its "ultra" is max
-            // reasoning plus automatic task delegation. llmux has no delegation
-            // to add, so `ultra` lands as the strongest level the model takes:
-            // `max` — on every tier, luna included.
-            "max".to_string()
-        } else {
-            e
+    let clamp = |e: String| -> Option<String> {
+        if e == "persistent" {
+            // `persistent` is a Codex CLI mode (long-running-task instructions
+            // plus a refreshing turn deadline), not a verified wire value.
+            // ASSUMPTION: like `ultra`, it lands as the strongest level the
+            // backend takes (`max`); llmux has no persistent-mode scaffolding to
+            // add. Models that do not list it ignore it (None = bypass).
+            return supports_persistent_effort(upstream_model).then(|| "max".to_string());
         }
+        Some(
+            if (e == "max" || e == "ultra") && !supports_extended_efforts(upstream_model) {
+                "xhigh".to_string()
+            } else if e == "ultra" {
+                // `ultra` is a selection, not a wire value. The catalog lists it for
+                // the sol / terra / astra tiers (not luna), but the codex backend
+                // takes none..max only — probed 2026-11-02 on gpt-6-astra,
+                // gpt-6.1-sol and gpt-5.6-terra: 400 "Invalid value: 'ultra'.
+                // Supported values are: 'none', 'minimal', 'low', 'medium', 'high',
+                // 'xhigh', and 'max'". The codex CLI resolves it before sending too
+                // (openai/codex protocol/src/openai_models/reasoning_effort.rs: the
+                // model's multi-agent effort, else max), because its "ultra" is max
+                // reasoning plus automatic task delegation. llmux has no delegation
+                // to add, so `ultra` lands as the strongest level the model takes:
+                // `max` — on every tier, luna included.
+                "max".to_string()
+            } else {
+                e
+            },
+        )
     };
     let configured = shape_effort.and_then(|e| {
         let e = e.trim();
         if e.is_empty() || e.eq_ignore_ascii_case("default") {
             None // bypass — the client's value rides through below
         } else {
-            Some(clamp(e.to_ascii_lowercase()))
+            clamp(e.to_ascii_lowercase())
         }
     });
     configured.or_else(|| {
@@ -491,7 +529,7 @@ fn resolve_reasoning_effort(
             .and_then(Value::as_str)
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| CODEX_EFFORT_VALUES.contains(&e.as_str()))
-            .map(clamp)
+            .and_then(clamp)
     })
 }
 
@@ -701,11 +739,15 @@ mod tests {
             ("TERRA", "gpt-6.1-terra"),
             ("luna", "gpt-6-luna"),
             ("LUNA", "gpt-6-luna"),
-            ("astra", "gpt-6.2-astra"),
-            ("ASTRA", "gpt-6.2-astra"),
+            // `astra` moved to gpt-6.3-astra on 2026-12-11.
+            ("astra", "gpt-6.3-astra"),
+            ("ASTRA", "gpt-6.3-astra"),
             ("gpt-6", "gpt-6-astra"),
             ("gpt-6.1", "gpt-6.1-sol"),
             ("gpt-6.2", "gpt-6.2-astra"),
+            ("gpt-6.3", "gpt-6.3-astra"),
+            ("gpt-6.3-astra", "gpt-6.3-astra"),
+            ("gpt-6.3-astra[1m]", "gpt-6.3-astra"),
             // The older tiers stay reachable by full id.
             ("gpt-6-astra", "gpt-6-astra"),
             ("gpt-6.2-sol", "gpt-6.2-sol"),
@@ -801,7 +843,13 @@ mod tests {
         assert!(supports_extended_efforts("gpt-6.2-astra"));
         assert!(!supports_extended_efforts("gpt-6.20-sol"));
         for (sent, wire) in [("max", "max"), ("ultra", "max"), ("xhigh", "xhigh")] {
-            for model in ["sol", "astra", "gpt-6.2-sol[1m]", "gpt-6.2-astra"] {
+            for model in [
+                "sol",
+                "astra",
+                "gpt-6.2-sol[1m]",
+                "gpt-6.2-astra",
+                "gpt-6.3-astra",
+            ] {
                 let body = json!({
                     "model": model,
                     "output_config": { "effort": sent },
@@ -811,6 +859,73 @@ mod tests {
                     translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
                 assert_eq!(upstream["reasoning"]["effort"], wire, "{sent} on {model}");
             }
+        }
+    }
+
+    #[test]
+    fn persistent_effort_is_accepted_on_gpt_6_3_astra_only() {
+        // Codex CLI models_cache (2026-12-11): only gpt-6.3-astra lists
+        // `persistent`. It lands as `max` on the wire (ASSUMPTION, like
+        // `ultra`); on every other model it is ignored (no effort sent).
+        assert!(supports_persistent_effort("gpt-6.3-astra"));
+        assert!(supports_extended_efforts("gpt-6.3-astra"));
+        assert!(!supports_extended_efforts("gpt-6.30-astra"));
+        for other in [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-5.5",
+            "gpt-6.3-sol",
+        ] {
+            assert!(!supports_persistent_effort(other), "{other}");
+        }
+        for model in ["astra", "gpt-6.3", "gpt-6.3-astra", "gpt-6.3-astra[1m]"] {
+            // Client-supplied.
+            let body = json!({
+                "model": model,
+                "output_config": { "effort": "persistent" },
+                "messages": [{"role":"user","content":"hi"}],
+            });
+            let (upstream, _) =
+                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            assert_eq!(upstream["model"], "gpt-6.3-astra", "{model}");
+            assert_eq!(upstream["reasoning"]["effort"], "max", "request on {model}");
+            // Configured (dashboard / config).
+            let body = json!({"model": model, "messages": [{"role":"user","content":"hi"}]});
+            let shape = CodexShape {
+                effort: Some("persistent".into()),
+                ..CodexShape::default()
+            };
+            let (upstream, _) = translate_request_with(&body, "s", &shape).expect("translate");
+            assert_eq!(
+                upstream["reasoning"]["effort"], "max",
+                "configured on {model}"
+            );
+        }
+        for model in ["gpt-6.2-astra", "gpt-6.1-sol", "gpt-5.5", "gpt-6-luna"] {
+            let body = json!({
+                "model": model,
+                "output_config": { "effort": "persistent" },
+                "messages": [{"role":"user","content":"hi"}],
+            });
+            let (upstream, _) =
+                translate_request_with(&body, "s", &CodexShape::default()).expect("translate");
+            assert_eq!(
+                upstream["reasoning"]["effort"],
+                serde_json::Value::Null,
+                "persistent is ignored on {model}"
+            );
+        }
+        // The other efforts are untouched on 6.3-astra.
+        for (sent, wire) in [("max", "max"), ("ultra", "max"), ("xhigh", "xhigh")] {
+            let effort = resolve_reasoning_effort(
+                &json!({ "output_config": { "effort": sent } }),
+                None,
+                "gpt-6.3-astra",
+            );
+            assert_eq!(effort.as_deref(), Some(wire), "{sent} on gpt-6.3-astra");
         }
     }
 
@@ -825,7 +940,8 @@ mod tests {
             ("gpt-5.6-terra[1m]", "gpt-5.6-terra"),
             ("sol[1m]", "gpt-6.2-sol"),
             ("gpt-6.2-sol[1m]", "gpt-6.2-sol"),
-            ("astra[1m]", "gpt-6.2-astra"),
+            ("astra[1m]", "gpt-6.3-astra"),
+            ("gpt-6.2-astra[1m]", "gpt-6.2-astra"),
             ("gpt-6.1-sol[1m]", "gpt-6.1-sol"),
             ("terra[1m]", "gpt-6.1-terra"),
             ("gpt-6.1-terra[1m]", "gpt-6.1-terra"),
@@ -962,8 +1078,11 @@ mod tests {
             },
         );
         for (requested, slug) in [
-            ("astra", "gpt-6.2-astra"),
-            ("ASTRA", "gpt-6.2-astra"),
+            ("astra", "gpt-6.3-astra"),
+            ("ASTRA", "gpt-6.3-astra"),
+            ("gpt-6.3", "gpt-6.3-astra"),
+            ("gpt-6.3-astra", "gpt-6.3-astra"),
+            ("gpt-6.3-astra[1m]", "gpt-6.3-astra"),
             ("gpt-6.2", "gpt-6.2-astra"),
             ("gpt-6.2-astra", "gpt-6.2-astra"),
             ("gpt-6.2-astra[1m]", "gpt-6.2-astra"),

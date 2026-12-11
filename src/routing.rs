@@ -182,6 +182,7 @@ fn builtin_codex_rules() -> Vec<Rule> {
         Rule::Exact("gpt-6.1-sol".to_string()),
         Rule::Exact("gpt-6.2-sol".to_string()),
         Rule::Exact("gpt-6.2-astra".to_string()),
+        Rule::Exact("gpt-6.3-astra".to_string()),
         Rule::Exact("gpt-6-luna".to_string()),
         Rule::Exact("sol".to_string()),
         Rule::Exact("terra".to_string()),

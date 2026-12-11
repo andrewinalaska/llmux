@@ -71,7 +71,17 @@ pub fn validate(body: &[u8]) -> Result<Value, String> {
         if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
             if !matches!(
                 effort.as_str(),
-                Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")
+                Some(
+                    "none"
+                        | "minimal"
+                        | "low"
+                        | "medium"
+                        | "high"
+                        | "xhigh"
+                        | "max"
+                        | "ultra"
+                        | "persistent"
+                )
             ) {
                 return Err("reasoning.effort is invalid".into());
             }
