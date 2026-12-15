@@ -715,7 +715,10 @@ pub enum HardLimit {
     AuthDead,
     /// Operator pause.
     Paused,
-    /// A live 429 park (account-wide, or Fable-scoped for a Fable request).
+    /// A LONG upstream-mandated 429 park: account-wide `retry-after` with
+    /// more than [`HARD_COOLDOWN_MIN`] left (or, for a Fable request, a
+    /// Fable-scoped park that long). Shorter or heuristic parks are soft
+    /// ([`soft_parked`]).
     CoolingDown,
     /// 5h window actually full: utilization >= 1.0 (NOT `five_hour_max`).
     FiveHourCap,
@@ -728,12 +731,37 @@ pub enum HardLimit {
 /// sessions; a live session keeps its pin until the window is truly full.
 pub const PINNED_FIVE_HOUR_CAP: f64 = 1.0;
 
+/// A 429 park moves a pinned session only when it is upstream-mandated
+/// (`retry-after`) and has more than this left. 300 s is the default
+/// Anthropic prompt-cache TTL: a park longer than that leaves the pinned
+/// account's cache cold anyway, so moving costs no extra cache write, while a
+/// shorter one (or a heuristic retry-after-less park, 8 s by default) is
+/// cheaper to ride out on the pinned account than to rewrite the whole
+/// context elsewhere.
+pub const HARD_COOLDOWN_MIN: Duration = Duration::from_secs(300);
+
+/// Remaining time of a park ending at `until`, or `None` once it lapsed.
+fn park_left(until: Option<SystemTime>, now: SystemTime) -> Option<Duration> {
+    until
+        .and_then(|u| u.duration_since(now).ok())
+        .filter(|d| !d.is_zero())
+}
+
+/// True when the pinned account holds a live park that is NOT a hard limit:
+/// a heuristic (retry-after-less) park, a `retry-after` park with at most
+/// [`HARD_COOLDOWN_MIN`] left, or — for a Fable request only — a Fable-scoped
+/// park that short. The pin stays; the request detours through the normal
+/// lease path until the park lapses. A non-Fable request ignores Fable-scoped
+/// parks entirely. Pure.
+pub fn soft_parked(acct: &AccountSnapshot, now: SystemTime, scope: RequestScope) -> bool {
+    park_left(acct.cooldown_until, now).is_some() || {
+        scope == RequestScope::Fable && park_left(acct.fable_cooldown_until(now), now).is_some()
+    }
+}
+
 /// The hard limit that forces a session pinned to `account` off it, or `None`
-/// when the pin holds. Pure. Any live park counts (unlike [`gate`], with no
-/// heuristic-degraded relaxation): when EVERY account is parked the session
-/// has nowhere to move, [`pick_session_account`] answers `None`, and the
-/// caller serves that request through the normal degraded-mode path while the
-/// pin itself stays put.
+/// when the pin holds. Pure. Only a long upstream-mandated park is hard (see
+/// [`HARD_COOLDOWN_MIN`]); a short or heuristic one is [`soft_parked`].
 pub fn hard_limit(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -755,10 +783,15 @@ pub fn hard_limit(
     if acct.paused {
         return Some(HardLimit::Paused);
     }
-    if acct.cooldown_until.is_some_and(|until| until > now) {
+    if acct.cooldown_source == Some(CooldownSource::RetryAfter)
+        && park_left(acct.cooldown_until, now).is_some_and(|left| left > HARD_COOLDOWN_MIN)
+    {
         return Some(HardLimit::CoolingDown);
     }
-    if scope == RequestScope::Fable && acct.fable_cooldown_active(now) {
+    if scope == RequestScope::Fable
+        && park_left(acct.fable_cooldown_until(now), now)
+            .is_some_and(|left| left > HARD_COOLDOWN_MIN)
+    {
         return Some(HardLimit::CoolingDown);
     }
     let five = acct.five_hour.map_or(0.0, |w| w.effective_utilization(now));
@@ -782,11 +815,13 @@ pub fn hard_limit(
 ///    and [`account_score`] ranking `pick_scoped` uses, so the new-session
 ///    target and the account-wide current cannot disagree.
 /// 2. If that is exhausted (every account past its headroom), any account
-///    with no [`hard_limit`] — never-left first, best [`account_score`] —
-///    because a request must not fail while an account can still serve it.
-///    An account the session left is reused only when nothing else can serve.
+///    with no [`hard_limit`] and no live park — never-left first, best
+///    [`account_score`] — because a request must not fail while an account
+///    can still serve it. An account the session left is reused only when
+///    no other servable account exists (the hop is still counted).
 ///
-/// `None` only when every account in the group is hard-limited.
+/// Hard-limited and [`soft_parked`] accounts are never candidates. `None`
+/// when no account can take the session right now.
 pub fn pick_session_account(
     snapshot: &PoolSnapshot,
     params: &SelectParams,
@@ -803,22 +838,24 @@ pub fn pick_session_account(
     // manual pin on a capped account nor heuristic-degraded mode can make
     // `pick_scoped` hand back an account the session must not use, and the
     // tier walk still runs over the accounts that remain.
-    fresh.accounts.retain(|a| {
-        !left.contains(&a.id) && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()
-    });
+    let servable = |a: &AccountSnapshot| {
+        in_group(a, group)
+            && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()
+            && !soft_parked(a, now, scope)
+    };
+    fresh
+        .accounts
+        .retain(|a| !left.contains(&a.id) && servable(a));
     let mut drain = *params;
     drain.mode = crate::config::SchedulerMode::PriorityDrain;
     if let Decision::Switch { to } = pick_scoped(&fresh, &drain, group, now, scope) {
         return Some(to);
     }
-    let servable = |a: &&AccountSnapshot| {
-        in_group(a, group) && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()
-    };
     let best = |never_left: bool| {
         snapshot
             .accounts
             .iter()
-            .filter(servable)
+            .filter(|a| servable(a))
             .filter(|a| !never_left || !left.contains(&a.id))
             .max_by(|a, b| {
                 account_score(a, params, now)
