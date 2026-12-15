@@ -183,8 +183,8 @@ pub struct PinStats {
     pub hops_by_day: BTreeMap<String, u64>,
     /// Sessions moved at least once (stored pins).
     pub sessions_moved: usize,
-    /// Requests of pinned sessions served off-pin during a short/heuristic
-    /// park in the last 24 hours (since daemon start; not persisted).
+    /// Leases served off a session's pin during a short/heuristic park in the
+    /// last 24 hours (since daemon start; not persisted).
     #[serde(default)]
     pub detours_24h: u64,
     /// `false` when the pin file could not be read or written.
@@ -330,7 +330,9 @@ impl SessionPins {
         );
         let mut persist = false;
         match &decision {
-            Decision::Keep(_) => {
+            // A detour is still activity on the pin: touch it like a keep, or
+            // idle pruning could drop an active session's pin mid-park.
+            Decision::Keep(_) | Decision::Detour(_) => {
                 if let Some(pin) = state.file.pins.get_mut(key) {
                     pin.last_ms = pin.last_ms.max(at_ms);
                 }
@@ -369,13 +371,6 @@ impl SessionPins {
                 tracing::info!(from = %from, to = %to, ?reason, "session hop (hard limit)");
                 persist = true;
             }
-            Decision::Detour(_) => {
-                state.detours.push_back(at_ms);
-                let day_ago = at_ms.saturating_sub(24 * 3600 * 1000);
-                while state.detours.front().is_some_and(|&t| t < day_ago) {
-                    state.detours.pop_front();
-                }
-            }
             Decision::Unserved => {}
         }
         if persist {
@@ -388,6 +383,19 @@ impl SessionPins {
             }
         }
         decision
+    }
+
+    /// Count one lease served OFF a session's pin during a short park (the
+    /// caller records it only after the normal path actually leased an
+    /// account other than the pin).
+    pub fn record_detour(&self, now: SystemTime) {
+        let at_ms = epoch_ms(now);
+        let mut state = self.lock();
+        state.detours.push_back(at_ms);
+        let day_ago = at_ms.saturating_sub(24 * 3600 * 1000);
+        while state.detours.front().is_some_and(|&t| t < day_ago) {
+            state.detours.pop_front();
+        }
     }
 
     /// Status counters at `now`.
@@ -986,7 +994,34 @@ mod tests {
             Decision::Keep(id("tech"))
         );
         let stats = store.stats(at(NOW + 20));
-        assert_eq!((stats.hops_24h, stats.detours_24h), (0, 2));
+        assert_eq!(stats.hops_24h, 0);
+        assert_eq!(stats.detours_24h, 0, "resolve itself never counts a detour");
+        store.record_detour(at(NOW + 20));
+        assert_eq!(store.stats(at(NOW + 20)).detours_24h, 1);
+    }
+
+    #[test]
+    fn detour_touches_the_pin_so_idle_pruning_keeps_it() {
+        let store = SessionPins::default();
+        resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+        let near_idle = NOW + 13 * 24 * HOUR;
+        let mut snap = tech_andrew(0.1, 0.1);
+        park(&mut snap, "tech", 8, false);
+        for a in &mut snap.accounts {
+            a.cooldown_until = a.cooldown_until.map(|_| at(near_idle + 8));
+        }
+        assert_eq!(
+            resolve(&store, "s", &snap, near_idle),
+            Decision::Detour(id("tech"))
+        );
+        // Another session's write two days later must not prune "s".
+        resolve(
+            &store,
+            "other",
+            &tech_andrew(0.1, 0.1),
+            near_idle + 2 * 24 * HOUR,
+        );
+        assert_eq!(store.pin("s").unwrap().account, "tech");
     }
 
     #[test]
