@@ -112,7 +112,7 @@ fn render(
     out
 }
 
-/// "  sessions: sticky-weighted · tech@x 12 pinned (3 active), … · hops 24h 0 · moved 0"
+/// "  sessions: sticky-weighted · tech@x 12 pinned (3 active), … · hops 24h 0 · moved 0 · detours 24h 0"
 /// — the `sticky-weighted` pin counters per account. `None` for daemons that
 /// predate the pin store (no `session_pins` object).
 fn session_pins_line(doc: &serde_json::Value) -> Option<String> {
