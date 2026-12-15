@@ -802,8 +802,12 @@ pub fn pick_session_account(
     fresh.accounts.retain(|a| !left.contains(&a.id));
     let mut drain = *params;
     drain.mode = crate::config::SchedulerMode::PriorityDrain;
+    // `pick_scoped` in heuristic-degraded mode may return a parked account;
+    // a session must never be assigned or moved onto a hard-limited one.
     if let Decision::Switch { to } = pick_scoped(&fresh, &drain, group, now, scope) {
-        return Some(to);
+        if hard_limit(snapshot, params, group, &to, now, scope).is_none() {
+            return Some(to);
+        }
     }
     let servable = |a: &&AccountSnapshot| {
         in_group(a, group) && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()
