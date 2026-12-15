@@ -11,11 +11,12 @@ this lifecycle; see [SDK error mapping](provider-compatibility.md#claude-agent-s
 - **`default` spends perishable quota first.** It prefers an eligible account whose soon-to-reset quota would otherwise expire unused, but stays on the current account unless another scores clearly higher (>25%), so prompt caches survive. This is a scoring preference, not a promise to always use the soonest-expiring account.
 - **`round-robin` never switches proactively.** Fewest switches and best cache locality, at the cost of letting other accounts' quota expire.
 - **`priority-drain` empties accounts in a fixed order.** Give accounts a tier; the lowest tier with an eligible account serves everything, and higher tiers are overflow. Use it to keep a bigger account untouched by automation while a smaller one is drained first.
+- **`sticky-weighted` keeps each Claude session on one account.** New sessions get the `priority-drain` pick; a running session stays on its account until a hard limit forces it off, so its prompt cache survives tier changes.
 - **You can pin or pause an account manually** (`p` in the TUI switcher; context menu in llmux-islands). Paused accounts are never selected.
 
 ## How selection works
 
-Which account serves the next request is decided by the scheduler. Three algorithms ship; cycle live with `S` in the TUI (persisted to `scheduler.mode`), or `POST /llmux/scheduler-mode {"mode": "default" | "round-robin" | "priority-drain"}`.
+Which account serves the next request is decided by the scheduler. Four algorithms ship; cycle live with `S` in the TUI (persisted to `scheduler.mode`), or `POST /llmux/scheduler-mode {"mode": "default" | "round-robin" | "priority-drain" | "sticky-weighted"}`.
 
 **Why switching matters:** the upstream prompt cache is scoped per account — every account switch invalidates it, and the next request re-reads the full conversation context uncached (token cost + latency). Both schedulers are therefore sticky on the current account; they differ in *when* they move and *who* is next.
 
@@ -77,6 +78,19 @@ Accounts' weekly windows roll at different times (tech@ Sat 15:59, andrew@ Sat 2
 A ceiling of `1.0` is allowed (`utilization <= 1.0` stays eligible); a real upstream 429 at 100% parks the account through the normal cooldown path.
 
 Hand edits to the config file take effect on `llmux restart`; the `S` toggle and TUI/endpoint limit edits apply live. Editing ceilings from the TUI (`L`) keeps an existing `priority`; the tier itself is set in the config file.
+
+## `sticky-weighted` — per-session pins over `priority-drain`
+
+`scheduler.mode = "sticky-weighted"` is `priority-drain` plus one rule for the **Claude group**: a session keeps the account it started on. Under `priority-drain` every live session follows the account-wide current, so each tier change (a 5h spill, the tier returning, an overlap promotion starting or ending) moves all of them at once, and every moved session re-writes its whole context into the new account's prompt cache.
+
+- **Session key.** The `X-Llmux-Session` header when present, otherwise the Claude Code session in `metadata.user_id` (`device_id` + `session_id`), scoped by the client key (tenant). The key is hashed before it is stored. A request with neither is served the `priority-drain` way and never pinned.
+- **First request.** The session is assigned the account `priority-drain` would pick for it right now: the tier walk, the 5h headroom (`five_hour_max` plus `spill_on_five_hour`), overlap promotion, then the perishability score within the tier. If every account is past its headroom, the best-scoring account that can still serve takes it.
+- **Hard limits only.** A pinned session moves only when its account is auth-dead, paused, parked by a 429, at a full 5h window (utilization ≥ 1.0, not `five_hour_max`), over its weekly ceiling, or gone. `five_hour_max` gates new sessions only: a session pinned at 5h 0.93 stays put.
+- **No flapping back.** A moved session is re-pinned to its new account. It never returns to an account it left while another account can serve it; a left account is reused only when nothing else can serve. Every move counts as a hop.
+- **Everything else is `priority-drain`.** The account-wide current, unkeyed requests and the Codex/Grok groups behave exactly as in `priority-drain`.
+- **Store.** Pins live in `~/.local/state/llmux/session-pins.json` (mode 0600, atomic writes) beside `account-history.json`. It holds hashed keys, account ids and timestamps only. Pins idle longer than `scheduler.session_pin_idle_days` (default 14) are pruned when the file is written. A missing file starts empty. An unreadable or corrupt file is logged and moved aside (`*.corrupt-<ms>`), and the store starts empty, so new requests get the `priority-drain` pick. A write failure is logged and never fails a request.
+- **Metrics.** `GET /llmux/status` carries `scheduler_mode` and `session_pins` (`pinned` and `active` pins per account, `hops_24h`, `hops_by_day`, `sessions_moved`, `persist_ok`). `llmux status` prints them on one `sessions:` line.
+- **Rollback.** Set `scheduler.mode` back to `"priority-drain"` and `llmux restart`. The pin store stays on disk, unused, until the mode returns.
 
 ## Adding a scheduler
 

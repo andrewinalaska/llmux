@@ -217,7 +217,7 @@ Details: [channels and updating](docs/operational-reference.md#channels-and-upda
 - [why llmux exists](docs/why-llmux.md) — the harness-is-capital bet
 - [what ships today](docs/features.md) — the complete feature list
 - [remote daemon](docs/remote.md) — one central daemon, remote-mode command matrix, transport security
-- [schedulers](docs/schedulers.md) — eligibility gates, `default`, `round-robin`, `priority-drain`, adding a mode
+- [schedulers](docs/schedulers.md) — eligibility gates, `default`, `round-robin`, `priority-drain`, `sticky-weighted`, adding a mode
 - [operational reference](docs/operational-reference.md) — commands, TUI keys, daemon/dashboard, release availability, per-computer client keys
 - [Codex frontend](docs/codex-frontend/README.md) — launch, SDK requirements, tools, HTTP and endpoint activity
 - [configuration](docs/configuration.md) — config keys, proxy/scheduler/routing, account types
