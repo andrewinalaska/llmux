@@ -799,15 +799,17 @@ pub fn pick_session_account(
     let mut fresh = snapshot.clone();
     fresh.current.remove(&slot);
     fresh.fable_current.remove(&slot);
-    fresh.accounts.retain(|a| !left.contains(&a.id));
+    // Candidates exclude every hard-limited account up front, so neither a
+    // manual pin on a capped account nor heuristic-degraded mode can make
+    // `pick_scoped` hand back an account the session must not use, and the
+    // tier walk still runs over the accounts that remain.
+    fresh.accounts.retain(|a| {
+        !left.contains(&a.id) && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()
+    });
     let mut drain = *params;
     drain.mode = crate::config::SchedulerMode::PriorityDrain;
-    // `pick_scoped` in heuristic-degraded mode may return a parked account;
-    // a session must never be assigned or moved onto a hard-limited one.
     if let Decision::Switch { to } = pick_scoped(&fresh, &drain, group, now, scope) {
-        if hard_limit(snapshot, params, group, &to, now, scope).is_none() {
-            return Some(to);
-        }
+        return Some(to);
     }
     let servable = |a: &&AccountSnapshot| {
         in_group(a, group) && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()

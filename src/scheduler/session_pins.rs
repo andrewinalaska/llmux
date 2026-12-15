@@ -925,6 +925,30 @@ mod tests {
     }
 
     #[test]
+    fn manual_pin_on_a_capped_account_keeps_the_tier_order_for_new_sessions() {
+        // Operator pinned tier-3 "spare", which is now at a full 5h window.
+        // A new session must get the priority-drain pick among the rest
+        // (tier-1 tech), not the best raw score (fresh tier-2 andrew).
+        let mut snap = pool(vec![
+            account("andrew", 2, 0.0, 0.0, NOW),
+            account("tech", 1, 0.5, 0.6, NOW),
+            account("spare", 3, 1.0, 0.1, NOW),
+        ]);
+        snap.manual_pin.insert(
+            BackendGroup::Claude,
+            crate::scheduler::ManualPin {
+                account: id("spare"),
+                until: at(NOW + HOUR),
+            },
+        );
+        let store = SessionPins::default();
+        assert_eq!(
+            resolve(&store, "s", &snap, NOW),
+            Decision::Assign(id("tech"))
+        );
+    }
+
+    #[test]
     fn idle_pins_are_pruned_at_write_time() {
         let store = SessionPins::default();
         resolve(&store, "old", &tech_andrew(0.1, 0.1), NOW);
