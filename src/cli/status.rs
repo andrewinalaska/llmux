@@ -94,6 +94,9 @@ fn render(
         "  current: {}",
         doc["current"].as_str().unwrap_or("(none)")
     );
+    if let Some(line) = session_pins_line(doc) {
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "update:");
     if server_version == client_version {
@@ -107,6 +110,50 @@ fn render(
         );
     }
     out
+}
+
+/// "  sessions: sticky-weighted · tech@x 12 pinned (3 active), … · hops 24h 0 · moved 0"
+/// — the `sticky-weighted` pin counters per account. `None` for daemons that
+/// predate the pin store (no `session_pins` object).
+fn session_pins_line(doc: &serde_json::Value) -> Option<String> {
+    let pins = doc.get("session_pins")?.as_object()?;
+    let mode = doc["scheduler_mode"].as_str().unwrap_or("?");
+    let pinned = pins.get("pinned").and_then(|v| v.as_object());
+    let active = pins.get("active").and_then(|v| v.as_object());
+    let mut per_account: Vec<String> = pinned
+        .into_iter()
+        .flatten()
+        .map(|(account, n)| {
+            let live = active
+                .and_then(|a| a.get(account))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            format!(
+                "{account} {} pinned ({live} active)",
+                n.as_u64().unwrap_or(0)
+            )
+        })
+        .collect();
+    if per_account.is_empty() {
+        per_account.push("0 pinned".to_string());
+    }
+    let hops = pins
+        .get("hops_24h")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let moved = pins
+        .get("sessions_moved")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let persist = if pins.get("persist_ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        " · pin store NOT persisting"
+    } else {
+        ""
+    };
+    Some(format!(
+        "  sessions: {mode} · {} · hops 24h {hops} · moved {moved}{persist}",
+        per_account.join(", ")
+    ))
 }
 
 /// `version_string` is "llmux X (channel id)" — drop the binary name

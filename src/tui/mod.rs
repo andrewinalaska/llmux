@@ -3279,15 +3279,16 @@ impl App {
         }
     }
 
-    /// Cycle the scheduler default → round-robin → priority-drain (persisted server
-    /// side; see README "Schedulers").
+    /// Cycle the scheduler default → round-robin → priority-drain →
+    /// sticky-weighted (persisted server side; see README "Schedulers").
     fn toggle_scheduler_mode(&mut self, view: Option<&DashboardView>) {
         use crate::config::SchedulerMode;
         let current = view.map_or(SchedulerMode::Default, |v| v.select_params.mode);
         let next = match current {
             SchedulerMode::Default => SchedulerMode::RoundRobin,
             SchedulerMode::RoundRobin => SchedulerMode::PriorityDrain,
-            SchedulerMode::PriorityDrain => SchedulerMode::Default,
+            SchedulerMode::PriorityDrain => SchedulerMode::StickyWeighted,
+            SchedulerMode::StickyWeighted => SchedulerMode::Default,
         };
         match &mut self.backend {
             Backend::Local(state) => match state.set_scheduler_mode(next) {

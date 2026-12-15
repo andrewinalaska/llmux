@@ -319,6 +319,9 @@ pub struct AppState {
     /// poller health, log console). The local TUI renders it directly; the
     /// `GET /llmux/dashboard` endpoint serializes it.
     pub hub: Arc<DashboardHub>,
+    /// `sticky-weighted` per-session account pins (Claude group). Armed with
+    /// its file at serve time; an unarmed store is memory-only.
+    pub session_pins: Arc<crate::scheduler::session_pins::SessionPins>,
     /// Activity-event receiver, taken by `serve` to spawn the fold task.
     /// `Mutex<Option<_>>` so `AppState` stays `Clone` (the receiver is a
     /// single-consumer resource — only the first `serve` takes it).
@@ -495,6 +498,7 @@ impl AppState {
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
+            session_pins: Arc::default(),
             pending_events: Arc::new(Mutex::new(Some(events_rx))),
             pending_logs: Arc::new(Mutex::new(logs_rx)),
             request_counter: Arc::new(AtomicU64::new(0)),
@@ -1142,6 +1146,18 @@ pub async fn serve(
         if let Err(err) = state.hub.account_history.arm(path) {
             tracing::warn!(error = %err, "account history persistence unavailable");
         }
+    }
+    // Session pins (`sticky-weighted`) live beside the other daemon state and
+    // load regardless of the current mode, so a live mode flip (TUI `S`) or a
+    // rollback-then-return keeps every pin. Never fails startup.
+    if let Some(path) = state
+        .activity_log_path
+        .as_ref()
+        .map(|p| p.with_file_name("session-pins.json"))
+    {
+        state
+            .session_pins
+            .arm(path, state.config.scheduler.session_pin_idle_days);
     }
 
     // Arm the durable keys-usage store (`docs/keys-history/spec.md` K). Its
@@ -2375,13 +2391,22 @@ async fn status(State(state): State<AppState>) -> Response {
         usage_controls: state.usage_controls.all(),
         plans: state.plans.all(),
     };
-    let body = status_json(
-        &state.pool.snapshot(),
-        &state.totals,
-        &state.select_params(),
-        SystemTime::now(),
-        &meta,
-    );
+    let now = SystemTime::now();
+    let params = state.select_params();
+    let mut body = status_json(&state.pool.snapshot(), &state.totals, &params, now, &meta);
+    // Additive: the live scheduler mode and the `sticky-weighted` session-pin
+    // counters (pins per account, active pins, hops per day). Reported in
+    // every mode, so a rollback to `priority-drain` still shows the store.
+    if let Some(doc) = body.as_object_mut() {
+        doc.insert(
+            "scheduler_mode".into(),
+            serde_json::json!(params.mode.label()),
+        );
+        doc.insert(
+            "session_pins".into(),
+            serde_json::to_value(state.session_pins.stats(now)).unwrap_or_default(),
+        );
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],

@@ -3169,6 +3169,14 @@ fn config_rows(view: &DashboardView, chrome: &Chrome) -> Vec<CfgRow> {
         },
         CfgRow {
             section: "scheduler",
+            label: "session pin idle days",
+            value: "config file".into(),
+            state: CfgState::ReadOnly,
+            note: "scheduler.session_pin_idle_days · sticky-weighted pin pruning",
+            action: None,
+        },
+        CfgRow {
+            section: "scheduler",
             label: "priority-drain 5h spill",
             value: format!("{}", view.select_params.spill_on_five_hour),
             state: CfgState::ReadOnly,
@@ -7058,6 +7066,8 @@ fn band_width_bounds(view: &DashboardView, rows: usize) -> BandWidths {
         [
             crate::config::SchedulerMode::Default,
             crate::config::SchedulerMode::RoundRobin,
+            crate::config::SchedulerMode::PriorityDrain,
+            crate::config::SchedulerMode::StickyWeighted,
         ]
         .into_iter()
         .map(|m| width(summary_mode_line(m)))
@@ -16751,6 +16761,7 @@ mod tests {
                 spill_on_five_hour: _,
                 overlap_promote: _,
                 seven_day_max_end: _,
+                session_pin_idle_days: _,
             } = scheduler;
             let crate::config::RoutingConfig {
                 enabled: _,
@@ -16825,6 +16836,7 @@ mod tests {
             "scheduler.spill_on_five_hour",
             "scheduler.overlap_promote",
             "scheduler.seven_day_max_end",
+            "scheduler.session_pin_idle_days",
             "claude_code.gpt_model_mapping.opus",
             "claude_code.gpt_model_mapping.sonnet",
             "claude_code.gpt_model_mapping.haiku",
