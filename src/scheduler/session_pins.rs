@@ -94,6 +94,10 @@ pub enum Decision {
         to: AccountId,
         reason: HardLimit,
     },
+    /// The pinned account holds a SHORT or heuristic park (not a hard
+    /// limit): the pin stays, and this request takes the normal lease path
+    /// until the park lapses. Counted as a detour, not a hop.
+    Detour(AccountId),
     /// No account in the group can serve (every one hard-limited). The caller
     /// falls back to the normal (priority-drain) lease path, which answers
     /// with its usual exhaustion semantics.
@@ -117,7 +121,16 @@ pub fn decide(
     };
     let pinned = AccountId(pin.account.clone());
     let Some(reason) = select::hard_limit(snapshot, params, group, &pinned, now, scope) else {
-        return Decision::Keep(pinned);
+        let parked = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id == pinned)
+            .is_some_and(|a| select::soft_parked(a, now, scope));
+        return if parked {
+            Decision::Detour(pinned)
+        } else {
+            Decision::Keep(pinned)
+        };
     };
     let mut left: Vec<AccountId> = pin.left.iter().map(|a| AccountId(a.clone())).collect();
     left.push(pinned.clone());
@@ -170,6 +183,10 @@ pub struct PinStats {
     pub hops_by_day: BTreeMap<String, u64>,
     /// Sessions moved at least once (stored pins).
     pub sessions_moved: usize,
+    /// Requests of pinned sessions served off-pin during a short/heuristic
+    /// park in the last 24 hours (since daemon start; not persisted).
+    #[serde(default)]
+    pub detours_24h: u64,
     /// `false` when the pin file could not be read or written.
     pub persist_ok: bool,
 }
@@ -180,6 +197,8 @@ struct State {
     persist_ok: bool,
     /// `scheduler.session_pin_idle_days`; `None` (unarmed store) = default.
     idle_days: Option<u64>,
+    /// Detour instants (epoch ms), trimmed to 24 h; memory-only.
+    detours: std::collections::VecDeque<u64>,
     /// When the store was last queued for a write (epoch ms). A pin's
     /// in-memory `last_ms` advances on every request, so "touched since the
     /// last write" must be judged against this, not against `last_ms`.
@@ -350,6 +369,13 @@ impl SessionPins {
                 tracing::info!(from = %from, to = %to, ?reason, "session hop (hard limit)");
                 persist = true;
             }
+            Decision::Detour(_) => {
+                state.detours.push_back(at_ms);
+                let day_ago = at_ms.saturating_sub(24 * 3600 * 1000);
+                while state.detours.front().is_some_and(|&t| t < day_ago) {
+                    state.detours.pop_front();
+                }
+            }
             Decision::Unserved => {}
         }
         if persist {
@@ -383,6 +409,7 @@ impl SessionPins {
             }
         }
         let day_ago = at_ms.saturating_sub(24 * 3600 * 1000);
+        stats.detours_24h = state.detours.iter().filter(|&&t| t >= day_ago).count() as u64;
         for hop in &state.file.hops {
             if hop.at_ms >= day_ago {
                 stats.hops_24h += 1;
@@ -473,6 +500,9 @@ pub fn utc_day(at_ms: u64) -> String {
 mod tests {
     use super::*;
     use crate::config::SchedulerMode;
+    use crate::scheduler::select::HARD_COOLDOWN_MIN;
+
+    const HARD_COOLDOWN_SECS: u64 = HARD_COOLDOWN_MIN.as_secs();
     use crate::scheduler::window::{QuotaWindow, WindowSource};
     use crate::scheduler::AccountSnapshot;
     use std::collections::BTreeMap;
@@ -733,7 +763,10 @@ mod tests {
             (|a| a.healthy = false, HardLimit::AuthDead),
             (|a| a.paused = true, HardLimit::Paused),
             (
-                |a| a.cooldown_until = Some(at(NOW + 600)),
+                |a| {
+                    a.cooldown_until = Some(at(NOW + 600));
+                    a.cooldown_source = Some(crate::scheduler::CooldownSource::RetryAfter);
+                },
                 HardLimit::CoolingDown,
             ),
             (
@@ -784,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_hard_limited_too_moves_again_never_back_while_another_serves() {
+    fn fallback_capped_moves_again_and_reuses_a_left_account_only_when_nothing_else_serves() {
         let three = |tech: f64, andrew: f64, spare: f64| {
             pool(vec![
                 account("andrew", 2, andrew, 0.1, NOW),
@@ -804,7 +837,8 @@ mod tests {
                 reason: HardLimit::FiveHourCap
             }
         );
-        // Everything else capped: a left account is reused rather than fail.
+        // Ratified exception: every never-left account is capped, so the
+        // left account is reused rather than fail the request (hop counted).
         assert_eq!(
             resolve(&store, "s", &three(0.0, 1.0, 1.0), NOW + 3),
             Decision::Move {
@@ -907,6 +941,114 @@ mod tests {
         );
     }
 
+    fn park(snap: &mut PoolSnapshot, who: &str, secs: u64, retry_after: bool) {
+        let a = snap.accounts.iter_mut().find(|a| a.id.0 == who).unwrap();
+        a.cooldown_until = Some(at(NOW + secs));
+        a.cooldown_source = Some(if retry_after {
+            crate::scheduler::CooldownSource::RetryAfter
+        } else {
+            crate::scheduler::CooldownSource::Heuristic
+        });
+    }
+
+    fn fable_park(snap: &mut PoolSnapshot, who: &str, secs: u64) {
+        use crate::scheduler::{Cooldown429Reason, CooldownScope, ModelScopedCooldown};
+        let a = snap.accounts.iter_mut().find(|a| a.id.0 == who).unwrap();
+        a.scoped_cooldowns = vec![ModelScopedCooldown {
+            scope: CooldownScope::ModelScoped("Fable".into()),
+            until: at(NOW + secs),
+            set_at: at(NOW),
+            reason: Cooldown429Reason::FableSuspectSnapshotMismatch,
+        }];
+    }
+
+    #[test]
+    fn heuristic_429_park_does_not_move_the_pin_it_detours() {
+        let store = SessionPins::default();
+        resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+        let mut snap = tech_andrew(0.1, 0.1);
+        park(&mut snap, "tech", 8, false);
+        assert_eq!(
+            resolve(&store, "s", &snap, NOW + 1),
+            Decision::Detour(id("tech"))
+        );
+        assert_eq!(store.pin("s").unwrap().account, "tech");
+        // Park lapsed: back on the pin with no hop.
+        assert_eq!(
+            resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW + 20),
+            Decision::Keep(id("tech"))
+        );
+        let stats = store.stats(at(NOW + 20));
+        assert_eq!((stats.hops_24h, stats.detours_24h), (0, 1));
+    }
+
+    #[test]
+    fn retry_after_at_or_below_threshold_does_not_move_above_moves_once() {
+        let limit = HARD_COOLDOWN_SECS;
+        for secs in [30, limit] {
+            let store = SessionPins::default();
+            resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+            let mut snap = tech_andrew(0.1, 0.1);
+            park(&mut snap, "tech", secs, true);
+            assert_eq!(
+                resolve(&store, "s", &snap, NOW),
+                Decision::Detour(id("tech")),
+                "retry-after {secs}s must not move"
+            );
+        }
+        let store = SessionPins::default();
+        resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+        let mut snap = tech_andrew(0.1, 0.1);
+        park(&mut snap, "tech", limit + 1, true);
+        assert_eq!(
+            resolve(&store, "s", &snap, NOW),
+            Decision::Move {
+                from: id("tech"),
+                to: id("andrew"),
+                reason: HardLimit::CoolingDown
+            }
+        );
+        assert_eq!(
+            resolve(&store, "s", &snap, NOW + 1),
+            Decision::Keep(id("andrew"))
+        );
+        assert_eq!(store.stats(at(NOW + 1)).hops_24h, 1);
+    }
+
+    #[test]
+    fn fable_park_never_moves_a_non_fable_request_and_long_one_moves_fable() {
+        let mut snap = tech_andrew(0.1, 0.1);
+        fable_park(&mut snap, "tech", 3600);
+        let store = SessionPins::default();
+        resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+        assert_eq!(
+            resolve(&store, "s", &snap, NOW + 1),
+            Decision::Keep(id("tech"))
+        );
+        let fable = |store: &SessionPins, snap: &PoolSnapshot| {
+            store.resolve(
+                "s",
+                snap,
+                &params(),
+                Some(BackendGroup::Claude),
+                at(NOW + 2),
+                RequestScope::Fable,
+            )
+        };
+        assert!(matches!(
+            fable(&store, &snap),
+            Decision::Move {
+                reason: HardLimit::CoolingDown,
+                ..
+            }
+        ));
+        let mut short = tech_andrew(0.1, 0.1);
+        fable_park(&mut short, "tech", 60);
+        let store = SessionPins::default();
+        resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+        assert_eq!(fable(&store, &short), Decision::Detour(id("tech")));
+    }
+
     #[test]
     fn degraded_pick_never_moves_a_session_onto_a_parked_account() {
         // Every account heuristically parked (degraded mode): pick_scoped
@@ -914,11 +1056,12 @@ mod tests {
         let store = SessionPins::default();
         resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
         let mut snap = tech_andrew(0.1, 0.1);
-        for a in &mut snap.accounts {
-            a.cooldown_until = Some(at(NOW + 30));
-            a.cooldown_source = Some(crate::scheduler::CooldownSource::Heuristic);
-        }
-        assert_eq!(resolve(&store, "s", &snap, NOW + 1), Decision::Unserved);
+        park(&mut snap, "tech", 30, false);
+        park(&mut snap, "andrew", 30, false);
+        assert_eq!(
+            resolve(&store, "s", &snap, NOW + 1),
+            Decision::Detour(id("tech"))
+        );
         assert_eq!(store.pin("s").unwrap().account, "tech");
         assert_eq!(resolve(&store, "new", &snap, NOW + 1), Decision::Unserved);
         assert_eq!(store.stats(at(NOW + 1)).hops_24h, 0);
@@ -1143,7 +1286,7 @@ mod tests {
                         *hops.entry(day(*ts)).or_default() += 1;
                         to.0
                     }
-                    Decision::Unserved => account.clone(),
+                    Decision::Detour(_) | Decision::Unserved => account.clone(),
                 };
                 last_seen.insert(key, (*ts, got.clone()));
                 used.entry(key).or_default().insert(got);

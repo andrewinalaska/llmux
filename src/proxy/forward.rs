@@ -2688,7 +2688,9 @@ fn lease_pinned(
     let account = match decision {
         PinDecision::Keep(id) | PinDecision::Assign(id) => id,
         PinDecision::Move { to, .. } => to,
-        PinDecision::Unserved => return None,
+        // Short/heuristic park on the pinned account: serve this request via
+        // the normal path, keep the pin.
+        PinDecision::Detour(_) | PinDecision::Unserved => return None,
     };
     state.pool.lease_account(&account)
 }

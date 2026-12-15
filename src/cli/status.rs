@@ -145,13 +145,17 @@ fn session_pins_line(doc: &serde_json::Value) -> Option<String> {
         .get("sessions_moved")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let detours = pins
+        .get("detours_24h")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let persist = if pins.get("persist_ok").and_then(serde_json::Value::as_bool) == Some(false) {
         " · pin store NOT persisting"
     } else {
         ""
     };
     Some(format!(
-        "  sessions: {mode} · {} · hops 24h {hops} · moved {moved}{persist}",
+        "  sessions: {mode} · {} · hops 24h {hops} · moved {moved} · detours 24h {detours}{persist}",
         per_account.join(", ")
     ))
 }
