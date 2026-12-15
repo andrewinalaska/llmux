@@ -9,6 +9,7 @@
 pub mod headers;
 pub mod idle_probe;
 pub mod select;
+pub mod session_pins;
 pub mod usage;
 pub mod window;
 
@@ -1319,6 +1320,28 @@ impl AccountPool {
             fingerprint: AccountFingerprint::of(acct),
         };
         Ok(lease)
+    }
+
+    /// Lease a NAMED account (`sticky-weighted` session pins): the caller has
+    /// already decided, over a snapshot, that `account` is the session's
+    /// account and is not hard-limited. Re-checks only the hard gates under
+    /// the write lock (auth failure, operator pause), so a pin decided on a
+    /// just-stale snapshot cannot lease a dead or benched account; a 429
+    /// that lands after the decision is handled by the forward retry loop.
+    /// `None` when the account is gone or hard-blocked.
+    pub fn lease_account(&self, account: &AccountId) -> Option<AccountLease> {
+        let mut state = self.write();
+        let acct = state.account_mut(account)?;
+        if acct.health != AccountHealth::Healthy || acct.paused {
+            return None;
+        }
+        acct.in_flight = acct.in_flight.saturating_add(1);
+        Some(AccountLease {
+            pool: Arc::clone(&self.inner),
+            id: acct.id.clone(),
+            credential: acct.credential.clone(),
+            fingerprint: AccountFingerprint::of(acct),
+        })
     }
 
     /// Run the pure selector over a fresh snapshot and commit the resulting
