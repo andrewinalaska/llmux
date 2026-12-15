@@ -180,6 +180,10 @@ struct State {
     persist_ok: bool,
     /// `scheduler.session_pin_idle_days`; `None` (unarmed store) = default.
     idle_days: Option<u64>,
+    /// When the store was last queued for a write (epoch ms). A pin's
+    /// in-memory `last_ms` advances on every request, so "touched since the
+    /// last write" must be judged against this, not against `last_ms`.
+    last_write_ms: u64,
     writer: Option<mpsc::SyncSender<()>>,
 }
 
@@ -309,10 +313,10 @@ impl SessionPins {
         match &decision {
             Decision::Keep(_) => {
                 if let Some(pin) = state.file.pins.get_mut(key) {
-                    if at_ms.saturating_sub(pin.last_ms) >= TOUCH_PERSIST.as_millis() as u64 {
-                        persist = true;
-                    }
                     pin.last_ms = pin.last_ms.max(at_ms);
+                }
+                if at_ms.saturating_sub(state.last_write_ms) >= TOUCH_PERSIST.as_millis() as u64 {
+                    persist = true;
                 }
             }
             Decision::Assign(id) => {
@@ -349,6 +353,7 @@ impl SessionPins {
             Decision::Unserved => {}
         }
         if persist {
+            state.last_write_ms = state.last_write_ms.max(at_ms);
             prune(&mut state.file, at_ms, idle_days);
             if let Some(writer) = &state.writer {
                 if let Err(mpsc::TrySendError::Disconnected(())) = writer.try_send(()) {
@@ -878,6 +883,45 @@ mod tests {
         reloaded.arm(dir.file(), 14);
         assert_eq!(reloaded.pin("s").unwrap().account, "tech");
         assert!(reloaded.stats(at(NOW)).persist_ok);
+    }
+
+    #[test]
+    fn frequent_touches_still_persist_last_use_hourly() {
+        // Requests every 30 min: each touch is < 1h after the previous one,
+        // but the store must still persist the advancing last_ms at least
+        // hourly, or a restart would reload a stale last_ms and prune a live pin.
+        let dir = TempDir::new();
+        {
+            let store = SessionPins::default();
+            store.arm(dir.file(), 14);
+            for step in 0..=3 {
+                resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW + step * 1800);
+            }
+        }
+        let reloaded = SessionPins::default();
+        reloaded.arm(dir.file(), 14);
+        let last = reloaded.pin("s").unwrap().last_ms;
+        assert!(
+            last >= (NOW + 3600) * 1000,
+            "persisted last_ms {last} is stale"
+        );
+    }
+
+    #[test]
+    fn degraded_pick_never_moves_a_session_onto_a_parked_account() {
+        // Every account heuristically parked (degraded mode): pick_scoped
+        // would still return a parked account; the session must not move.
+        let store = SessionPins::default();
+        resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW);
+        let mut snap = tech_andrew(0.1, 0.1);
+        for a in &mut snap.accounts {
+            a.cooldown_until = Some(at(NOW + 30));
+            a.cooldown_source = Some(crate::scheduler::CooldownSource::Heuristic);
+        }
+        assert_eq!(resolve(&store, "s", &snap, NOW + 1), Decision::Unserved);
+        assert_eq!(store.pin("s").unwrap().account, "tech");
+        assert_eq!(resolve(&store, "new", &snap, NOW + 1), Decision::Unserved);
+        assert_eq!(store.stats(at(NOW + 1)).hops_24h, 0);
     }
 
     #[test]
