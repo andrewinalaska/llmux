@@ -1909,6 +1909,20 @@ mod tests {
     /// The three replacements an in-flight observation must NOT survive —
     /// including the two a stable `kind:account_uuid` identity cannot see.
     #[test]
+    fn lease_account_leases_the_named_account_and_refuses_a_dead_one() {
+        let pool = AccountPool::new(&[oauth_account("a"), oauth_account("b")]);
+        let lease = pool.lease_account(&id("b")).expect("healthy named account");
+        assert_eq!(lease.account_id(), &id("b"));
+        drop(lease);
+        assert!(pool.lease_account(&id("missing")).is_none());
+        pool.record_auth_failure(&id("b"), Some(http::StatusCode::UNAUTHORIZED));
+        assert!(
+            pool.lease_account(&id("b")).is_none(),
+            "a pin decided on a stale snapshot must not lease an auth-dead account"
+        );
+    }
+
+    #[test]
     fn fingerprint_changes_on_every_kind_of_replacement() {
         let pool = AccountPool::new(&[oauth_account("a")]);
         let before = pool.fingerprint(&id("a")).expect("fingerprint");
