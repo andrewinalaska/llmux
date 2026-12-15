@@ -973,13 +973,20 @@ mod tests {
             Decision::Detour(id("tech"))
         );
         assert_eq!(store.pin("s").unwrap().account, "tech");
+        // Even a LONG heuristic park is not upstream-mandated: still a detour.
+        let mut long = tech_andrew(0.1, 0.1);
+        park(&mut long, "tech", HARD_COOLDOWN_SECS * 4, false);
+        assert_eq!(
+            resolve(&store, "s", &long, NOW + 2),
+            Decision::Detour(id("tech"))
+        );
         // Park lapsed: back on the pin with no hop.
         assert_eq!(
             resolve(&store, "s", &tech_andrew(0.1, 0.1), NOW + 20),
             Decision::Keep(id("tech"))
         );
         let stats = store.stats(at(NOW + 20));
-        assert_eq!((stats.hops_24h, stats.detours_24h), (0, 1));
+        assert_eq!((stats.hops_24h, stats.detours_24h), (0, 2));
     }
 
     #[test]
