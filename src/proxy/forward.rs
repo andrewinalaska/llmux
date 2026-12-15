@@ -205,7 +205,9 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
 /// Code's `ANTHROPIC_CUSTOM_HEADERS="X-Llmux-Session: orch"`). llmux-only
 /// metadata: parsed once at forward entry, then REMOVED from the request so
 /// no provider path can forward it upstream. It is a display/stats label —
-/// never a credential, never a routing or tenant input.
+/// never a credential or tenant input. Its only routing role is as the
+/// `sticky-weighted` session pin key (hashed, tenant-scoped; see
+/// `scheduler::session_pins`).
 pub const SESSION_HEADER: &str = "x-llmux-session";
 
 /// Longest session name kept, in characters (after sanitizing).
@@ -327,7 +329,8 @@ struct ForwardContext {
     tenant: Option<String>,
     /// Operator-assigned session name from the `X-Llmux-Session` header
     /// ([`session_name_from_headers`]), parsed once at entry; the header
-    /// itself is already gone from `headers`. Label only; never gates routing.
+    /// itself is already gone from `headers`. A label, plus the
+    /// `sticky-weighted` session pin key; never gates access.
     session_name: Option<String>,
     /// Message-kind classification + input excerpt (TUI UI-3 U1), decided once
     /// at entry from the buffered body by [`crate::proxy::classify`]. Display
