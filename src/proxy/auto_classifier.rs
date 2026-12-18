@@ -34,24 +34,35 @@ pub struct Sessions {
 fn identity(tenant: Option<&str>, body: &Value) -> Option<(String, String)> {
     let tenant = tenant?;
     let raw = body.get("metadata")?.get("user_id")?.as_str()?;
-    if raw.trim().is_empty() || raw.len() > 2048 || tenant.len() > 256 {
+    if tenant.len() > 256 {
         return None;
     }
-    // Current Claude Code sends JSON INSIDE the string. Ignore account_uuid:
-    // it is not session identity and can change while the session continues.
-    let session = if raw.trim_start().starts_with('{') {
+    Some((tenant.to_string(), session_identity(raw)?))
+}
+
+/// The Claude Code SESSION identity carried in a raw `metadata.user_id`
+/// string. Single source for every consumer that keys on "the same Claude
+/// session" (the auto-classifier's session table, `sticky-weighted` pins).
+/// Current Claude Code sends JSON INSIDE the string: `device_id` +
+/// `session_id` (account_uuid is ignored — it is not session identity and can
+/// change while the session continues). The historical opaque form
+/// (including the old `..._session_UUID`) is taken whole. Empty or
+/// oversized (> 2048 bytes) input, or JSON missing either id, is `None`.
+pub(crate) fn session_identity(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() || raw.len() > 2048 {
+        return None;
+    }
+    if raw.trim_start().starts_with('{') {
         let metadata: Value = serde_json::from_str(raw).ok()?;
         let device = metadata.get("device_id")?.as_str()?;
         let session = metadata.get("session_id")?.as_str()?;
         if device.is_empty() || session.is_empty() {
             return None;
         }
-        format!("json:{}", json!([device, session]))
+        Some(format!("json:{}", json!([device, session])))
     } else {
-        // Historical opaque user_id, including the old ..._session_UUID form.
-        format!("opaque:{raw}")
-    };
-    Some((tenant.to_string(), session))
+        Some(format!("opaque:{raw}"))
+    }
 }
 
 pub(super) fn system_blocks(body: &Value) -> Vec<&str> {

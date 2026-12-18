@@ -916,10 +916,19 @@ pub struct SchedulerConfig {
     /// and is inert when this is not above it. Needs `overlap_promote`.
     #[serde(default = "default_seven_day_max_end")]
     pub seven_day_max_end: f64,
+    /// `sticky-weighted` only: a session pin idle (no request) for more than
+    /// this many days is pruned from the pin store at its next write, so the
+    /// file stays small. Default 14. Additive.
+    #[serde(default = "default_session_pin_idle_days")]
+    pub session_pin_idle_days: u64,
 }
 
 pub fn default_seven_day_max_end() -> f64 {
     0.99
+}
+
+pub fn default_session_pin_idle_days() -> u64 {
+    14
 }
 
 /// Selection algorithm (config `scheduler.mode`).
@@ -938,15 +947,35 @@ pub enum SchedulerMode {
     /// drains first, unset = last); a higher tier serves only once every
     /// lower tier is ineligible. Perishability scoring applies within a tier.
     PriorityDrain,
+    /// Per-session stickiness over the `priority-drain` policy (Claude group
+    /// only): each session (`X-Llmux-Session`, else the Claude
+    /// `metadata.user_id` session) is pinned to an account on its first
+    /// request; only NEW sessions follow the priority-drain pick (tier walk,
+    /// 5h headroom, overlap promotion, perishability score). A pinned
+    /// session moves only on a hard limit and never back to an account it
+    /// left. Every other group schedules exactly as `priority-drain`.
+    StickyWeighted,
 }
 
 impl SchedulerMode {
+    /// True for the modes that run the `priority-drain` tier walk for the
+    /// account-wide current (`priority-drain` itself and `sticky-weighted`,
+    /// which layers per-session pins over it). Every drain-only branch in the
+    /// selector keys on this, so the two modes cannot drift apart.
+    pub fn drains(self) -> bool {
+        matches!(
+            self,
+            SchedulerMode::PriorityDrain | SchedulerMode::StickyWeighted
+        )
+    }
+
     /// Compact encoding for the live-mode atomic (inverse of [`Self::from_u8`]).
     pub fn as_u8(self) -> u8 {
         match self {
             SchedulerMode::Default => 0,
             SchedulerMode::RoundRobin => 1,
             SchedulerMode::PriorityDrain => 2,
+            SchedulerMode::StickyWeighted => 3,
         }
     }
 
@@ -955,6 +984,7 @@ impl SchedulerMode {
         match raw {
             1 => SchedulerMode::RoundRobin,
             2 => SchedulerMode::PriorityDrain,
+            3 => SchedulerMode::StickyWeighted,
             _ => SchedulerMode::Default,
         }
     }
@@ -965,6 +995,7 @@ impl SchedulerMode {
             SchedulerMode::Default => "default",
             SchedulerMode::RoundRobin => "round-robin",
             SchedulerMode::PriorityDrain => "priority-drain",
+            SchedulerMode::StickyWeighted => "sticky-weighted",
         }
     }
 }
@@ -982,6 +1013,7 @@ impl Default for SchedulerConfig {
             spill_on_five_hour: true,
             overlap_promote: false,
             seven_day_max_end: default_seven_day_max_end(),
+            session_pin_idle_days: default_session_pin_idle_days(),
         }
     }
 }

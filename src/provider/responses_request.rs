@@ -1180,6 +1180,23 @@ fn tool_result_output(
                         has_image = true;
                         parts.push(json!({"type": "input_image", "image_url": url}));
                     }
+                    // Claude Code's ToolSearch answers with `tool_reference` blocks; the
+                    // tool's schema itself arrives in `tools[]`, so the block only records
+                    // which tool was loaded. Refusing it 400'd every later turn of a
+                    // session that had loaded a deferred tool.
+                    "tool_reference" => {
+                        let name = item
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .ok_or_else(|| {
+                                invalid(
+                                    &format!("{ipath}.tool_name"),
+                                    "expected a non-empty string",
+                                )
+                            })?;
+                        push_text(format!("Tool loaded: {name}"), &mut parts, &mut texts);
+                    }
                     other => {
                         return Err(invalid(
                             &format!("{ipath}.type"),
@@ -1879,6 +1896,28 @@ mod tests {
              "content": [{"type": "text", "text": "22C"}]},
         ]}]});
         assert_eq!(build(&body, Codex)["input"][0]["output"], "22C");
+    }
+
+    #[test]
+    fn tool_search_tool_references_become_text_on_both_flavors() {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_1",
+             "content": [{"type": "tool_reference", "tool_name": "SendMessage"},
+                         {"type": "tool_reference", "tool_name": "Monitor"}]},
+        ]}]});
+        for flavor in [Codex, Grok] {
+            assert_eq!(
+                build(&body, flavor)["input"][0]["output"],
+                "Tool loaded: SendMessage\nTool loaded: Monitor",
+                "{flavor:?}"
+            );
+        }
+        let nameless = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_1",
+             "content": [{"type": "tool_reference"}]},
+        ]}]});
+        let message = reject(&nameless, Codex);
+        assert!(message.contains("content[0].tool_name"), "{message:?}");
     }
 
     #[test]

@@ -176,7 +176,7 @@ fn ramped_seven_day_max(
 
 /// Overlap promotion and the ceiling ramp only exist in `priority-drain`.
 fn overlap_active(params: &SelectParams) -> bool {
-    params.overlap_promote && params.mode == crate::config::SchedulerMode::PriorityDrain
+    params.overlap_promote && params.mode.drains()
 }
 
 const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -531,7 +531,7 @@ pub fn pick_scoped(
         .collect();
     // `priority-drain`: only the lowest tier with capacity (or a strict 5h
     // hold) is a candidate; every other mode keeps all gate-eligible accounts.
-    let (eligible, drain_hold) = if params.mode == crate::config::SchedulerMode::PriorityDrain {
+    let (eligible, drain_hold) = if params.mode.drains() {
         let plan = drain_plan(&gated, params, now, &|a| {
             gate_without_five_hour(a, params, now, headers_only, heuristic_degraded, scope)
         });
@@ -700,6 +700,171 @@ pub fn pick_scoped(
             retry_after: exhausted_retry(),
         },
     }
+}
+
+/// Why a session pinned to an account must leave it (`sticky-weighted`).
+/// Only HARD limits move a live session: everything else (the 5h/7d
+/// selection ceilings, staleness, the preemptive Fable-weekly exclusion,
+/// a better-ranked peer) keeps the pin, because a move rewrites the whole
+/// session context into the new account's prompt cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardLimit {
+    /// Account no longer configured in the request's group.
+    Gone,
+    /// Auth is dead (refresh token rejected / 401) until re-login.
+    AuthDead,
+    /// Operator pause.
+    Paused,
+    /// A LONG upstream-mandated 429 park: account-wide `retry-after` with
+    /// more than [`HARD_COOLDOWN_MIN`] left (or, for a Fable request, a
+    /// Fable-scoped park that long). Shorter or heuristic parks are soft
+    /// ([`soft_parked`]).
+    CoolingDown,
+    /// 5h window actually full: utilization >= 1.0 (NOT `five_hour_max`).
+    FiveHourCap,
+    /// Weekly window over the account's effective weekly ceiling.
+    SevenDayCap,
+}
+
+/// 5h utilization at or above which a PINNED session leaves its account.
+/// `five_hour_max` (0.90 by default) is only the headroom gate for NEW
+/// sessions; a live session keeps its pin until the window is truly full.
+pub const PINNED_FIVE_HOUR_CAP: f64 = 1.0;
+
+/// A 429 park moves a pinned session only when it is upstream-mandated
+/// (`retry-after`) and has more than this left. 300 s is the default
+/// Anthropic prompt-cache TTL: a park longer than that leaves the pinned
+/// account's cache cold anyway, so moving costs no extra cache write, while a
+/// shorter one (or a heuristic retry-after-less park, 8 s by default) is
+/// cheaper to ride out on the pinned account than to rewrite the whole
+/// context elsewhere.
+pub const HARD_COOLDOWN_MIN: Duration = Duration::from_secs(300);
+
+/// Remaining time of a park ending at `until`, or `None` once it lapsed.
+fn park_left(until: Option<SystemTime>, now: SystemTime) -> Option<Duration> {
+    until
+        .and_then(|u| u.duration_since(now).ok())
+        .filter(|d| !d.is_zero())
+}
+
+/// True when the pinned account holds a live park that is NOT a hard limit:
+/// a heuristic (retry-after-less) park, a `retry-after` park with at most
+/// [`HARD_COOLDOWN_MIN`] left, or — for a Fable request only — a Fable-scoped
+/// park that short. The pin stays; the request detours through the normal
+/// lease path until the park lapses. A non-Fable request ignores Fable-scoped
+/// parks entirely. Pure.
+pub fn soft_parked(acct: &AccountSnapshot, now: SystemTime, scope: RequestScope) -> bool {
+    park_left(acct.cooldown_until, now).is_some() || {
+        scope == RequestScope::Fable && park_left(acct.fable_cooldown_until(now), now).is_some()
+    }
+}
+
+/// The hard limit that forces a session pinned to `account` off it, or `None`
+/// when the pin holds. Pure. Only a long upstream-mandated park is hard (see
+/// [`HARD_COOLDOWN_MIN`]); a short or heuristic one is [`soft_parked`].
+pub fn hard_limit(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    group: Option<BackendGroup>,
+    account: &AccountId,
+    now: SystemTime,
+    scope: RequestScope,
+) -> Option<HardLimit> {
+    let Some(acct) = snapshot
+        .accounts
+        .iter()
+        .find(|a| &a.id == account && in_group(a, group))
+    else {
+        return Some(HardLimit::Gone);
+    };
+    if !acct.healthy {
+        return Some(HardLimit::AuthDead);
+    }
+    if acct.paused {
+        return Some(HardLimit::Paused);
+    }
+    if acct.cooldown_source == Some(CooldownSource::RetryAfter)
+        && park_left(acct.cooldown_until, now).is_some_and(|left| left > HARD_COOLDOWN_MIN)
+    {
+        return Some(HardLimit::CoolingDown);
+    }
+    if scope == RequestScope::Fable
+        && park_left(acct.fable_cooldown_until(now), now)
+            .is_some_and(|left| left > HARD_COOLDOWN_MIN)
+    {
+        return Some(HardLimit::CoolingDown);
+    }
+    let five = acct.five_hour.map_or(0.0, |w| w.effective_utilization(now));
+    if five >= PINNED_FIVE_HOUR_CAP {
+        return Some(HardLimit::FiveHourCap);
+    }
+    let (_, seven_max, _) = effective_limits(acct, params, now);
+    let seven = acct.seven_day.map_or(0.0, |w| w.effective_utilization(now));
+    if seven > seven_max {
+        return Some(HardLimit::SevenDayCap);
+    }
+    None
+}
+
+/// The account a session should be assigned to (`sticky-weighted`): on its
+/// first request, or when a hard limit forces it off its pin. Pure.
+///
+/// 1. The `priority-drain` pick over a snapshot with the group's current
+///    slots cleared and the accounts in `left` removed: the same tier walk,
+///    5h headroom (`five_hour_max` + `spill_on_five_hour`), overlap promotion
+///    and [`account_score`] ranking `pick_scoped` uses, so the new-session
+///    target and the account-wide current cannot disagree.
+/// 2. If that is exhausted (every account past its headroom), any account
+///    with no [`hard_limit`] and no live park — never-left first, best
+///    [`account_score`] — because a request must not fail while an account
+///    can still serve it. An account the session left is reused only when
+///    no other servable account exists (the hop is still counted).
+///
+/// Hard-limited and [`soft_parked`] accounts are never candidates. `None`
+/// when no account can take the session right now.
+pub fn pick_session_account(
+    snapshot: &PoolSnapshot,
+    params: &SelectParams,
+    group: Option<BackendGroup>,
+    now: SystemTime,
+    scope: RequestScope,
+    left: &[AccountId],
+) -> Option<AccountId> {
+    let slot = group.unwrap_or(BackendGroup::Claude);
+    let mut fresh = snapshot.clone();
+    fresh.current.remove(&slot);
+    fresh.fable_current.remove(&slot);
+    // Candidates exclude every hard-limited account up front, so neither a
+    // manual pin on a capped account nor heuristic-degraded mode can make
+    // `pick_scoped` hand back an account the session must not use, and the
+    // tier walk still runs over the accounts that remain.
+    let servable = |a: &AccountSnapshot| {
+        in_group(a, group)
+            && hard_limit(snapshot, params, group, &a.id, now, scope).is_none()
+            && !soft_parked(a, now, scope)
+    };
+    fresh
+        .accounts
+        .retain(|a| !left.contains(&a.id) && servable(a));
+    let mut drain = *params;
+    drain.mode = crate::config::SchedulerMode::PriorityDrain;
+    if let Decision::Switch { to } = pick_scoped(&fresh, &drain, group, now, scope) {
+        return Some(to);
+    }
+    let best = |never_left: bool| {
+        snapshot
+            .accounts
+            .iter()
+            .filter(|a| servable(a))
+            .filter(|a| !never_left || !left.contains(&a.id))
+            .max_by(|a, b| {
+                account_score(a, params, now)
+                    .total_cmp(&account_score(b, params, now))
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .map(|a| a.id.clone())
+    };
+    best(true).or_else(|| best(false))
 }
 
 /// Drain tier of an account (`account_limits.<name>.priority`); unset sorts
@@ -879,7 +1044,7 @@ pub fn current_outranked(
     current: &AccountId,
     now: SystemTime,
 ) -> bool {
-    if params.mode != crate::config::SchedulerMode::PriorityDrain {
+    if !params.mode.drains() {
         return false;
     }
     let Some(me) = snapshot.accounts.iter().find(|a| &a.id == current) else {
@@ -913,7 +1078,7 @@ pub fn tier_withheld(
     account: &AccountSnapshot,
     now: SystemTime,
 ) -> Option<String> {
-    if params.mode != crate::config::SchedulerMode::PriorityDrain {
+    if !params.mode.drains() {
         return None;
     }
     let group = Some(account.group);
@@ -1232,7 +1397,7 @@ fn rank(
             return by_tier;
         }
     }
-    if params.mode == crate::config::SchedulerMode::PriorityDrain {
+    if params.mode.drains() {
         // Overlapped accounts first (earliest 7d reset, then tier), then tiers.
         let by_drain = drain_order(a, params, now).cmp(&drain_order(b, params, now));
         if by_drain != Ordering::Equal {

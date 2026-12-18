@@ -73,8 +73,10 @@ use view::DashboardView;
 /// endpoint; this is the quick-pick set. `gpt-6-astra` added 2026-09-07: it is
 /// in [`crate::provider::codex`]'s passthrough list, so a pin set from here is
 /// forwarded upstream VERBATIM rather than rewritten to the configured pin.
-/// `gpt-6.1-terra` added 2026-11-10 and `gpt-6.2-sol` / `gpt-6.2-astra` 2026-11-17 on the same terms.
+/// `gpt-6.1-terra` added 2026-11-10 and `gpt-6.2-sol` / `gpt-6.2-astra` 2026-11-17 on the same terms;
+/// `gpt-6.3-astra` (catalog priority 1) 2026-12-11.
 const CODEX_MODELS: &[&str] = &[
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -3279,15 +3281,16 @@ impl App {
         }
     }
 
-    /// Cycle the scheduler default → round-robin → priority-drain (persisted server
-    /// side; see README "Schedulers").
+    /// Cycle the scheduler default → round-robin → priority-drain →
+    /// sticky-weighted (persisted server side; see README "Schedulers").
     fn toggle_scheduler_mode(&mut self, view: Option<&DashboardView>) {
         use crate::config::SchedulerMode;
         let current = view.map_or(SchedulerMode::Default, |v| v.select_params.mode);
         let next = match current {
             SchedulerMode::Default => SchedulerMode::RoundRobin,
             SchedulerMode::RoundRobin => SchedulerMode::PriorityDrain,
-            SchedulerMode::PriorityDrain => SchedulerMode::Default,
+            SchedulerMode::PriorityDrain => SchedulerMode::StickyWeighted,
+            SchedulerMode::StickyWeighted => SchedulerMode::Default,
         };
         match &mut self.backend {
             Backend::Local(state) => match state.set_scheduler_mode(next) {
@@ -6338,14 +6341,15 @@ mod tests {
     /// a model llmux can route but cannot be cycled to is not switchable.
     #[test]
     fn codex_model_cycle_reaches_gpt_6_astra_from_the_sol_pin() {
-        // Newest generation first (gpt-6.2-sol, the openai/codex catalog's
-        // priority-1 default since 2026-11-17), and every entry is distinct (a
+        // Newest generation first (gpt-6.3-astra, the Codex catalog's
+        // priority-1 model since 2026-12-11), and every entry is distinct (a
         // duplicate would make the modulo cycle skip a model forever).
-        assert_eq!(CODEX_MODELS[0], "gpt-6.2-sol");
-        assert_eq!(CODEX_MODELS[1], "gpt-6.2-astra");
+        assert_eq!(CODEX_MODELS[0], "gpt-6.3-astra");
+        assert_eq!(CODEX_MODELS[1], "gpt-6.2-sol");
+        assert_eq!(CODEX_MODELS[2], "gpt-6.2-astra");
         // gpt-6.1-terra (2026-11-10) sits next to its generation's flagship.
-        assert_eq!(CODEX_MODELS[3], "gpt-6.1-terra");
-        assert_eq!(CODEX_MODELS.len(), 12);
+        assert_eq!(CODEX_MODELS[4], "gpt-6.1-terra");
+        assert_eq!(CODEX_MODELS.len(), 13);
         let mut sorted = CODEX_MODELS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -6382,7 +6386,7 @@ mod tests {
         app.cycle_codex_model(Some(&view));
         assert_eq!(
             app.take_pending_codex().map(|c| c.model),
-            Some("gpt-6.2-sol".to_string())
+            Some("gpt-6.3-astra".to_string())
         );
     }
 

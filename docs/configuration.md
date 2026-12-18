@@ -105,7 +105,8 @@ Each account tracks 5-hour and 7-day quota windows. The scheduler chooses among 
 | `usage_poll_secs` | `300` | Per-account OAuth usage poll interval. |
 | `usage_max_age_secs` | `600` | Usage older than this is stale; stale accounts are skipped unless all are stale. |
 | `refresh_ahead_secs` | `25200` | Background refresh threshold; default 7 hours before token expiry. |
-| `mode` | `default` | `default`, `round-robin` or `priority-drain` ([schedulers](schedulers.md)). |
+| `mode` | `default` | `default`, `round-robin`, `priority-drain` or `sticky-weighted` ([schedulers](schedulers.md)). |
+| `session_pin_idle_days` | `14` | `sticky-weighted` only: session pins idle longer than this are pruned when the pin store is written. |
 | `overlap_promote` | `false` | `priority-drain` only: serve (and ramp the weekly ceiling of) an account whose weekly window still runs while a peer has already rolled into a fresh one ([schedulers](schedulers.md)). |
 | `seven_day_max_end` | `0.99` | Weekly ceiling an overlapped account ramps up to by its own reset (needs `overlap_promote`; inert if not above its `seven_day_max`). |
 | `spill_on_five_hour` | `true` | `priority-drain` only: let the next tier serve while a lower tier is blocked only by its 5h ceiling; `false` = strict drain with a `429` until it clears. |
@@ -184,7 +185,7 @@ Codex settings are configurable in the config file and adjustable live from the 
 |---|---|
 | `codex.default_model` | Upstream Codex model slug; default `gpt-5.6-sol`. |
 | `codex.fast` | Sends `service_tier: "priority"` when true. |
-| `codex.reasoning_effort` | Optional: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (`ultra` on `gpt-6.2-sol`/`-astra`, `gpt-6.1-sol`/`-terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`/`-terra`). `max`/`ultra` clamp to `xhigh` on models below the gpt-5.6 family. |
+| `codex.reasoning_effort` | Optional: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (`ultra` on `gpt-6.3-astra`, `gpt-6.2-sol`/`-astra`, `gpt-6.1-sol`/`-terra`, `gpt-6-astra`, `gpt-6-sol` and `gpt-5.6-sol`/`-terra`). `max`/`ultra` clamp to `xhigh` on models below the gpt-5.6 family. `persistent` is accepted on `gpt-6.3-astra` only (sent upstream as `max`) and ignored elsewhere. |
 
 For Claude Code model-selection details, including `gpt-5.5[1m]` and the long-context compaction workaround, see [operational-reference.md](operational-reference.md#selecting-the-codex-model-from-claude-code) and [faq.md](faq.md#gpt-55-stops-around-265k-context-what-should-i-do).
 

@@ -66,19 +66,19 @@ not that it is zero.
   NEWEST gpt generation that ships that variant (openai/codex `models.json`,
   read 2026-10-06, 2026-11-10 and 2026-11-17): `sol` → `gpt-6.2-sol`
   (2026-11-17; was `gpt-6.1-sol`, released 2026-09-29), `terra` → `gpt-6.1-terra` (2026-10-26), `luna` → `gpt-6-luna`
-  (2026-09-22) and `astra` → `gpt-6.2-astra` (2026-11-17; was `gpt-6-astra`). Generation 6 shipped no terra
+  (2026-09-22) and `astra` → `gpt-6.3-astra` (2026-12-11; was `gpt-6.2-astra`, and `gpt-6-astra` before 2026-11-17). Generation 6 shipped no terra
   tier, so `terra` stayed on `gpt-5.6-terra` until generation 6.1 shipped one.
   The bare generation ids resolve to that generation's flagship: `gpt-5.6` →
   `gpt-5.6-sol`, `gpt-6` → `gpt-6-astra`, `gpt-6.1` → `gpt-6.1-sol`, `gpt-6.2` →
-  `gpt-6.2-astra`. `sol`
+  `gpt-6.2-astra`, `gpt-6.3` → `gpt-6.3-astra`. `sol`
   moved from `gpt-5.6-sol` and `luna` from `gpt-5.6-luna` on 2026-10-06, and
   `terra` from `gpt-5.6-terra` on 2026-11-10 — the 5.6 rows stay in the
   catalog and remain addressable by full id.
-  `astra` / `gpt-6.2` advertise on `gpt-6.2-astra[1m]` and the bare `gpt-6` id on
+  `astra` / `gpt-6.3` advertise on `gpt-6.3-astra[1m]`, `gpt-6.2` on `gpt-6.2-astra[1m]` and the bare `gpt-6` id on
   `gpt-6-astra[1m]` — a deliberate
   asymmetry: on astra the bare aliases advertise the 1M row, so `astra` /
   `gpt-6` resolve to that row's upstream slug and to the ~1,050,000-token window
-  this catalog publishes for it, while the explicit base id (`gpt-6.2-astra`, `gpt-6-astra`) is the
+  this catalog publishes for it, while the explicit base id (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6-astra`) is the
   way to pick the openai/codex catalog's 272000. The 6.1-sol / 6.1-terra /
   6-sol / 6-luna pairs follow the 5.6 convention instead (aliases on the base row; the `[1m]`
   twin is an explicit opt-in). That is catalog resolution, **not** a client-side
@@ -177,7 +177,8 @@ not that it is zero.
   2026-11-10 `fable` moved from `claude-fable-5-1[1m]` to
   `claude-fable-5-2[1m]` (Fable 5.2 released 2026-11-09) and `terra` from
   `gpt-5.6-terra` to `gpt-6.1-terra`. On 2026-11-17 `sol` moved to `gpt-6.2-sol` and `astra` to
-  `gpt-6.2-astra[1m]`. The version
+  `gpt-6.2-astra[1m]`, and on 2026-12-11 `astra` moved on to `gpt-6.3-astra[1m]`
+  (`gpt-6.2-astra[1m]` keeps `gpt-6.2`). The version
   aliases `opus-5` / `sonnet-5` / `fable-5-1` and the bare generation id
   `gpt-5.6` did NOT move — they stay on their generation, because floating a version-pinned
   alias onto a new model would be silent substitution. Anyone who needs one specific model must send
@@ -255,9 +256,11 @@ model it does not curate.
 | claude-sonnet-5     | —            | Claude Sonnet 5     | low, medium, high, xhigh, max        | 200000      | claude |
 | claude-haiku-5-5[1m] | haiku, haiku-5-5 | Claude Haiku 5.5 [1M] | low, medium, high, xhigh, max | 1000000 | claude |
 | claude-haiku-5-5 | — | Claude Haiku 5.5 | low, medium, high, xhigh, max | 1000000 | claude |
+| gpt-6.3-astra[1m]   | astra, gpt-6.3 | GPT-6.3-Astra [1M] | low, medium, high, xhigh, max, ultra, persistent | 1000000     | codex  |
+| gpt-6.3-astra       | —            | GPT-6.3-Astra       | low, medium, high, xhigh, max, ultra, persistent | 272000      | codex  |
 | gpt-6.2-sol[1m]     | —            | GPT-6.2-Sol [1M]    | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
 | gpt-6.2-sol         | sol          | GPT-6.2-Sol         | low, medium, high, xhigh, max, ultra | 500000      | codex  |
-| gpt-6.2-astra[1m]   | astra, gpt-6.2 | GPT-6.2-Astra [1M] | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
+| gpt-6.2-astra[1m]   | gpt-6.2      | GPT-6.2-Astra [1M] | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
 | gpt-6.2-astra       | —            | GPT-6.2-Astra       | low, medium, high, xhigh, max, ultra | 272000      | codex  |
 | gpt-6.1-sol[1m]     | —            | GPT-6.1-Sol [1M]    | low, medium, high, xhigh, max, ultra | 1000000     | codex  |
 | gpt-6.1-sol         | gpt-6.1      | GPT-6.1-Sol         | low, medium, high, xhigh, max, ultra | 272000      | codex  |
@@ -409,6 +412,16 @@ alias). Twins advertise 1000000 on the strength of OpenAI's published
 `gpt-6`) stay reachable by full id. None of the 6.2 rows has been probed
 through the daemon before the install.
 
+`gpt-6.3-astra` (added 2026-12-11) takes `astra` and the bare `gpt-6.3` on its
+`[1m]` twin, same arrangement as 6.2-astra; `gpt-6.2-astra[1m]` keeps `gpt-6.2`.
+It is the only row that lists the `persistent` effort ("Keep working on
+long-running tasks"). llmux accepts `persistent` on `gpt-6.3-astra` only (an
+exact-id gate in `src/provider/codex.rs`), ignores it on every other codex
+model, and sends `max` upstream: `persistent` is a Codex CLI mode (long-task
+instructions plus a refreshing turn deadline), and whether the backend accepts
+it as a wire value is unverified, so it lands like `ultra`. Not yet probed
+through the daemon.
+
 ## Selecting a model
 
 There are three ways to select a catalog model:
@@ -545,6 +558,19 @@ To move the client-side denominator for those, the SUBMITTED id has to end in
 `[1m]`: pick the `[1M]` row in the picker, or type `/model astra[1m]` /
 `/model grok[1m]` (and for grok, mind the
 [500k upstream ceiling](#the-grok-1m-twin)).
+
+## Model sweep: 2026-12-11
+
+Added `gpt-6.3-astra` and its `[1m]` twin (51 curated rows, was 49). Not in
+upstream 2lab-ai/llmux as of 2026-12-11 (v0.2.27 has no `gpt-6.3`). Source for
+the spec (display name, efforts incl. `persistent`, context 272000 / 872000,
+text + image + audio input, fast tier): the Codex CLI's `models_cache.json`
+(slug `gpt-6.3-astra`, priority 1, default effort `medium`). Price, read
+2026-12-11 from the OpenAI [model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and [pricing page](https://developers.openai.com/api/docs/pricing): $8 in / $40
+out / $0.40 cached / $10 cache write (30m); over 272k $16 / $60 / $0.80 / $20.
+Same as gpt-6.2-astra. `astra` moved to the twin; `gpt-6.2-astra` stays
+reachable by full id and by `gpt-6.2`.
 
 ## Model sweep: 2026-11-17
 

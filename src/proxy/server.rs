@@ -319,6 +319,9 @@ pub struct AppState {
     /// poller health, log console). The local TUI renders it directly; the
     /// `GET /llmux/dashboard` endpoint serializes it.
     pub hub: Arc<DashboardHub>,
+    /// `sticky-weighted` per-session account pins (Claude group). Armed with
+    /// its file at serve time; an unarmed store is memory-only.
+    pub session_pins: Arc<crate::scheduler::session_pins::SessionPins>,
     /// Activity-event receiver, taken by `serve` to spawn the fold task.
     /// `Mutex<Option<_>>` so `AppState` stays `Clone` (the receiver is a
     /// single-consumer resource — only the first `serve` takes it).
@@ -495,6 +498,7 @@ impl AppState {
             config,
             events: Some(events_tx),
             hub: Arc::new(DashboardHub::default()),
+            session_pins: Arc::default(),
             pending_events: Arc::new(Mutex::new(Some(events_rx))),
             pending_logs: Arc::new(Mutex::new(logs_rx)),
             request_counter: Arc::new(AtomicU64::new(0)),
@@ -1142,6 +1146,18 @@ pub async fn serve(
         if let Err(err) = state.hub.account_history.arm(path) {
             tracing::warn!(error = %err, "account history persistence unavailable");
         }
+    }
+    // Session pins (`sticky-weighted`) live beside the other daemon state and
+    // load regardless of the current mode, so a live mode flip (TUI `S`) or a
+    // rollback-then-return keeps every pin. Never fails startup.
+    if let Some(path) = state
+        .activity_log_path
+        .as_ref()
+        .map(|p| p.with_file_name("session-pins.json"))
+    {
+        state
+            .session_pins
+            .arm(path, state.config.scheduler.session_pin_idle_days);
     }
 
     // Arm the durable keys-usage store (`docs/keys-history/spec.md` K). Its
@@ -2375,13 +2391,22 @@ async fn status(State(state): State<AppState>) -> Response {
         usage_controls: state.usage_controls.all(),
         plans: state.plans.all(),
     };
-    let body = status_json(
-        &state.pool.snapshot(),
-        &state.totals,
-        &state.select_params(),
-        SystemTime::now(),
-        &meta,
-    );
+    let now = SystemTime::now();
+    let params = state.select_params();
+    let mut body = status_json(&state.pool.snapshot(), &state.totals, &params, now, &meta);
+    // Additive: the live scheduler mode and the `sticky-weighted` session-pin
+    // counters (pins per account, active pins, hops per day). Reported in
+    // every mode, so a rollback to `priority-drain` still shows the store.
+    if let Some(doc) = body.as_object_mut() {
+        doc.insert(
+            "scheduler_mode".into(),
+            serde_json::json!(params.mode.label()),
+        );
+        doc.insert(
+            "session_pins".into(),
+            serde_json::to_value(state.session_pins.stats(now)).unwrap_or_default(),
+        );
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -3288,10 +3313,20 @@ async fn login_start_endpoint(
     // the terminal phase against this `state`.
     let app = state.clone();
     let task_state = state_id.clone();
+    tracing::info!(provider = provider.as_str(), "login started");
     let handle = tokio::spawn(async move {
+        // The outcome goes to the server log too: the GUI shows only a short
+        // reason, and the log is where an operator looks first. The message
+        // is token-free (see `run_login`).
         let phase = match run_login(&app, provider, &task_state).await {
-            Ok(account) => super::login::LoginPhase::Done { account },
-            Err(message) => super::login::LoginPhase::Error { message },
+            Ok(account) => {
+                tracing::info!(provider = provider.as_str(), %account, "login finished");
+                super::login::LoginPhase::Done { account }
+            }
+            Err(message) => {
+                tracing::warn!(provider = provider.as_str(), error = %message, "login failed");
+                super::login::LoginPhase::Error { message }
+            }
         };
         app.logins.finish(&task_state, phase);
     });
@@ -3441,6 +3476,10 @@ async fn login_cancel_endpoint(
     body: axum::extract::Json<LoginCancelRequest>,
 ) -> Response {
     let cancelled = state.logins.cancel(&body.state);
+    // The cancelled task is aborted before it can log its own outcome.
+    if cancelled {
+        tracing::info!("login cancelled");
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -4841,7 +4880,7 @@ mod tests {
         let models = body["models"].as_array().expect("models array");
         // 49 curated (15 claude + 20 codex + 4 grok + 10 openrouter) + 1
         // synthesized (grok-4.3 is out-of-catalog now).
-        assert_eq!(models.len(), 50);
+        assert_eq!(models.len(), 52);
 
         let by_id = |id: &str| {
             models
@@ -4881,9 +4920,32 @@ mod tests {
         assert_eq!(by_id("gpt-6.2-sol[1m]")["max_context"], 1_000_000);
         assert_eq!(
             by_id("gpt-6.2-astra[1m]")["aliases"],
-            serde_json::json!(["astra", "gpt-6.2"])
+            serde_json::json!(["gpt-6.2"])
         );
         assert_eq!(by_id("gpt-6.2-astra")["max_context"], 272_000);
+        // gpt-6.3-astra (2026-12-11): owns `astra`, lists `persistent`.
+        assert_eq!(
+            by_id("gpt-6.3-astra[1m]")["aliases"],
+            serde_json::json!(["astra", "gpt-6.3"])
+        );
+        assert_eq!(by_id("gpt-6.3-astra")["max_context"], 272_000);
+        assert_eq!(
+            by_id("gpt-6.3-astra")["efforts"],
+            serde_json::json!([
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ])
+        );
+        assert!(!by_id("gpt-6.2-astra")["efforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "persistent"));
         assert_eq!(by_id("gpt-6.2-astra[1m]")["max_context"], 1_000_000);
         assert_eq!(by_id("gpt-6-astra")["aliases"], serde_json::json!([]));
         assert_eq!(

@@ -205,7 +205,9 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
 /// Code's `ANTHROPIC_CUSTOM_HEADERS="X-Llmux-Session: orch"`). llmux-only
 /// metadata: parsed once at forward entry, then REMOVED from the request so
 /// no provider path can forward it upstream. It is a display/stats label —
-/// never a credential, never a routing or tenant input.
+/// never a credential or tenant input. Its only routing role is as the
+/// `sticky-weighted` session pin key (hashed, tenant-scoped; see
+/// `scheduler::session_pins`).
 pub const SESSION_HEADER: &str = "x-llmux-session";
 
 /// Longest session name kept, in characters (after sanitizing).
@@ -327,7 +329,8 @@ struct ForwardContext {
     tenant: Option<String>,
     /// Operator-assigned session name from the `X-Llmux-Session` header
     /// ([`session_name_from_headers`]), parsed once at entry; the header
-    /// itself is already gone from `headers`. Label only; never gates routing.
+    /// itself is already gone from `headers`. A label, plus the
+    /// `sticky-weighted` session pin key; never gates access.
     session_name: Option<String>,
     /// Message-kind classification + input excerpt (TUI UI-3 U1), decided once
     /// at entry from the buffered body by [`crate::proxy::classify`]. Display
@@ -1540,10 +1543,18 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
     // latency to this request.
     state.trigger_idle_probes(group);
 
+    // `sticky-weighted` pin key (tenant + session name, else the Claude
+    // session in `metadata.user_id`); `None` = unkeyed → normal lease path.
+    let pin_key = crate::scheduler::session_pins::session_key(
+        ctx.tenant.as_deref(),
+        ctx.session_name.as_deref(),
+        ctx.user_id.as_deref(),
+    );
+
     loop {
         // 1. Lease the current account for the group (evaluate on demand when
         // none).
-        let lease = match acquire_lease(state, group, &params, scope) {
+        let lease = match acquire_lease(state, group, &params, scope, pin_key.as_deref()) {
             Ok(lease) => {
                 // Forensics for the multi-park path: one quiet line per park
                 // episode when the pool recovered after grace park(s) — never
@@ -1768,7 +1779,7 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         input
                             .pointer("/reasoning/effort")
                             .and_then(serde_json::Value::as_str),
-                        Some("minimal" | "ultra")
+                        Some("minimal" | "ultra" | "persistent")
                     ) {
                         report.warnings.push("reasoning.effort");
                     }
@@ -2022,7 +2033,9 @@ async fn run_taxonomy_loop(state: &AppState, ctx: &mut ForwardContext) -> Respon
                         Some("minimal") => {
                             body["output_config"]["effort"] = serde_json::json!("low")
                         }
-                        Some("ultra") => body["output_config"]["effort"] = serde_json::json!("max"),
+                        Some("ultra" | "persistent") => {
+                            body["output_config"]["effort"] = serde_json::json!("max")
+                        }
                         _ => {}
                     }
                     if let Some(model) = body["model"].as_str() {
@@ -2647,6 +2660,58 @@ fn reevaluate_if_current_ineligible(
     }
 }
 
+/// `sticky-weighted` (Claude group only): resolve the session's pinned
+/// account — assigning it on the session's first request, moving it once on a
+/// hard limit — and lease exactly that account. `None` = not applicable
+/// (other mode or group, unkeyed request) or no account can serve the pin;
+/// the caller then takes the normal priority-drain lease path, so a pin-store
+/// problem degrades to the rollback mode's behavior, never to an error.
+fn lease_pinned(
+    state: &AppState,
+    group: Option<BackendGroup>,
+    params: &select::SelectParams,
+    scope: select::RequestScope,
+    pin_key: Option<&str>,
+    now: SystemTime,
+) -> PinLease {
+    use crate::scheduler::session_pins::Decision as PinDecision;
+    if params.mode != crate::config::SchedulerMode::StickyWeighted
+        || group != Some(BackendGroup::Claude)
+    {
+        return PinLease::NotPinned;
+    }
+    let Some(key) = pin_key else {
+        return PinLease::NotPinned;
+    };
+    let snapshot = state.pool.snapshot();
+    let decision = state
+        .session_pins
+        .resolve(key, &snapshot, params, group, now, scope);
+    let account = match decision {
+        PinDecision::Keep(id) | PinDecision::Assign(id) => id,
+        PinDecision::Move { to, .. } => to,
+        // Short/heuristic park on the pinned account: serve this request via
+        // the normal path, keep the pin.
+        PinDecision::Detour(pinned) => return PinLease::Detour(pinned),
+        PinDecision::Unserved => return PinLease::NotPinned,
+    };
+    match state.pool.lease_account(&account) {
+        Some(lease) => PinLease::Leased(lease),
+        None => PinLease::NotPinned,
+    }
+}
+
+/// Outcome of [`lease_pinned`].
+enum PinLease {
+    /// Not applicable or nothing to lease: take the normal path.
+    NotPinned,
+    /// The session's account, leased.
+    Leased(crate::scheduler::AccountLease),
+    /// The pinned account is in a short park: take the normal path; a lease
+    /// it grants on a different account is counted as a detour.
+    Detour(AccountId),
+}
+
 /// Why `acquire_lease` failed, for the client-facing failure mode (issue
 /// #71): a transient cooldown park must never be answered with a
 /// window-reset-scale `retry-after`.
@@ -2666,8 +2731,32 @@ fn acquire_lease(
     group: Option<BackendGroup>,
     params: &crate::scheduler::select::SelectParams,
     scope: select::RequestScope,
+    pin_key: Option<&str>,
 ) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
     let now = SystemTime::now();
+    let detour_from = match lease_pinned(state, group, params, scope, pin_key, now) {
+        PinLease::Leased(lease) => return Ok(lease),
+        PinLease::Detour(pinned) => Some(pinned),
+        PinLease::NotPinned => None,
+    };
+    let leased = acquire_unpinned(state, group, params, scope, now);
+    if let (Ok(lease), Some(pinned)) = (&leased, &detour_from) {
+        if lease.account_id() != pinned {
+            state.session_pins.record_detour(now);
+        }
+    }
+    leased
+}
+
+/// The normal (non-pinned) lease path: sticky current fast-path, else one
+/// selection pass and a second lease attempt.
+fn acquire_unpinned(
+    state: &AppState,
+    group: Option<BackendGroup>,
+    params: &crate::scheduler::select::SelectParams,
+    scope: select::RequestScope,
+    now: SystemTime,
+) -> Result<crate::scheduler::AccountLease, ExhaustInfo> {
     // Heuristic-degraded selection MUST go through `pick`, not the sticky
     // fast-path. `lease_for` deliberately ignores the 5h/7d ceilings for the
     // sticky current; in degraded mode it also drops the Heuristic cooldown
@@ -6496,6 +6585,76 @@ mod tests {
     }
 
     #[test]
+    fn sticky_weighted_leases_the_session_pin_not_the_moving_current() {
+        let state = test_state(
+            "http://127.0.0.1:9",
+            vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
+        );
+        let mut sticky = state.select_params();
+        sticky.mode = crate::config::SchedulerMode::StickyWeighted;
+        let claude = Some(BackendGroup::Claude);
+        let scope = select::RequestScope::NonFable;
+        let lease_id = |params: &select::SelectParams, key: Option<&str>| {
+            acquire_lease(&state, claude, params, scope, key)
+                .expect("lease")
+                .account_id()
+                .clone()
+        };
+        let first = lease_id(&sticky, Some("k"));
+        let other = AccountId(if first.0 == "a" { "b" } else { "a" }.into());
+        state
+            .pool
+            .switch_to(&other, &sticky, SystemTime::now())
+            .expect("switch current");
+        // The account-wide current moved; the pinned session did not.
+        assert_eq!(lease_id(&sticky, Some("k")), first);
+        // An unkeyed request follows the current as before.
+        assert_eq!(lease_id(&sticky, None), other);
+        // Rollback: priority-drain ignores the pin store entirely.
+        let mut drain = sticky;
+        drain.mode = crate::config::SchedulerMode::PriorityDrain;
+        assert_eq!(lease_id(&drain, Some("k")), other);
+        // Codex / grok / legacy groups are never pinned.
+        for group in [None, Some(BackendGroup::Codex), Some(BackendGroup::Grok)] {
+            assert!(
+                matches!(
+                    lease_pinned(&state, group, &sticky, scope, Some("k"), SystemTime::now()),
+                    PinLease::NotPinned
+                ),
+                "{group:?} must not consult pins"
+            );
+        }
+        assert_eq!(state.session_pins.stats(SystemTime::now()).hops_24h, 0);
+    }
+
+    #[test]
+    fn sticky_weighted_short_park_detours_off_pin_and_keeps_the_pin() {
+        let state = test_state(
+            "http://127.0.0.1:9",
+            vec![oauth_account("a", "at-a"), oauth_account("b", "at-b")],
+        );
+        let mut sticky = state.select_params();
+        sticky.mode = crate::config::SchedulerMode::StickyWeighted;
+        let claude = Some(BackendGroup::Claude);
+        let scope = select::RequestScope::NonFable;
+        let pinned = acquire_lease(&state, claude, &sticky, scope, Some("k"))
+            .expect("assign")
+            .account_id()
+            .clone();
+        // A retry-after-less 429 parks the pinned account briefly (Heuristic).
+        state.pool.record_429(&pinned, None, SystemTime::now());
+        let served = acquire_lease(&state, claude, &sticky, scope, Some("k"))
+            .expect("detour lease")
+            .account_id()
+            .clone();
+        assert_ne!(served, pinned, "the request is served off-pin");
+        let stats = state.session_pins.stats(SystemTime::now());
+        assert_eq!((stats.hops_24h, stats.detours_24h), (0, 1));
+        let key_pin = state.session_pins.pin("k").expect("pin kept");
+        assert_eq!(key_pin.account, pinned.0, "the pin did not move");
+    }
+
+    #[test]
     fn heuristic_429_lockout_still_leases_an_account_not_a_hard_refuse() {
         // The bug: a retry-after-less (Heuristic) 429 burst parks the WHOLE
         // pool, after which every request used to get a hard local 429 for the
@@ -6513,7 +6672,7 @@ mod tests {
         state.pool.record_429(&AccountId("b".into()), None, now);
 
         // Degraded mode: a lease is still granted (no hard pool refuse).
-        let lease = acquire_lease(&state, None, &params, select::RequestScope::NonFable)
+        let lease = acquire_lease(&state, None, &params, select::RequestScope::NonFable, None)
             .expect("degraded mode must still lease an account");
         // It is one of the two parked accounts (the soonest-freed; here both
         // were parked at the same instant so the stable id tiebreak picks "a").
@@ -6537,7 +6696,8 @@ mod tests {
                 &state2,
                 None,
                 &state2.select_params(),
-                select::RequestScope::NonFable
+                select::RequestScope::NonFable,
+                None,
             )
             .is_err(),
             "RetryAfter parks are a real quota signal and must NOT be bypassed"
@@ -6590,7 +6750,7 @@ mod tests {
 
         // Acquisition must NOT re-lease the over-quota sticky current "a"; it
         // must serve the quota-clean, heuristic-only peer "b" that `pick` ranks.
-        let lease = acquire_lease(&state, None, &params, select::RequestScope::NonFable)
+        let lease = acquire_lease(&state, None, &params, select::RequestScope::NonFable, None)
             .expect("degraded mode must lease the quota-clean soonest-freed account");
         assert_eq!(
             lease.account_id(),

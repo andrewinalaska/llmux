@@ -522,6 +522,18 @@ const GPT_6_2_ASTRA: ModelPrice = ModelPrice::new(8.0, 40.0, 0.4, 10.0).with_lon
     0.8,
     20.0,
 );
+/// gpt-6.3-astra (OpenAI model page + pricing page, read 2026-12-11, standard
+/// tier, prompts <=272k): $8 in / $40 out / $0.40 cached / $10 cache write
+/// (30m); over 272k the whole request bills at $16 in / $60 out / $0.80
+/// cached / $20 write. The same rates as gpt-6.2-astra today, but a separate
+/// constant so a future price change to either lands on one row only.
+const GPT_6_3_ASTRA: ModelPrice = ModelPrice::new(8.0, 40.0, 0.4, 10.0).with_long_context_at(
+    OPENAI_LONG_CONTEXT_THRESHOLD,
+    16.0,
+    60.0,
+    0.8,
+    20.0,
+);
 /// gpt-6-luna (2026-09-22 launch, standard tier): $0.10 in / $0.50 out /
 /// $0.01 cached input; over 272k: $0.20 in / $0.75 out / $0.02 cached.
 /// Same sourcing and conventions as [`GPT_6_SOL`].
@@ -611,6 +623,7 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         "gpt-6.1-terra" => Some(GPT_6_1_TERRA),
         "gpt-6.2-sol" => Some(GPT_6_2_SOL),
         "gpt-6.2" | "gpt-6.2-astra" => Some(GPT_6_2_ASTRA),
+        "gpt-6.3" | "gpt-6.3-astra" => Some(GPT_6_3_ASTRA),
         "gpt-6-luna" => Some(GPT_6_LUNA),
         "grok-4.5" => Some(GROK_4_5),
         "grok-4.7" => Some(GROK_4_7),
@@ -662,6 +675,10 @@ fn builtin_price(model_norm_lower: &str) -> Option<ModelPrice> {
         // has its own row above); `gpt-6.20-*` must miss this branch, hence
         // the required `-`.
         Some(GPT_6_2_ASTRA)
+    } else if model_norm_lower.starts_with("gpt-6.3-") {
+        // Astra is the only 6.3 tier listed so far, hence the `gpt-6.3-`
+        // default; `gpt-6.30-*` must miss this branch, hence the required `-`.
+        Some(GPT_6_3_ASTRA)
     } else if model_norm_lower.starts_with("gpt-6-astra-") {
         Some(GPT_6_ASTRA)
     } else if model_norm_lower.starts_with("gpt-6-sol-") {
@@ -1449,6 +1466,11 @@ mod tests {
             ("gpt-6.2-astra-20261117", GPT_6_2_ASTRA),
             // An unlisted 6.2 tier takes the flagship (astra) default.
             ("gpt-6.2-future", GPT_6_2_ASTRA),
+            // gpt-6.3-astra: pricing page + model page, read 2026-12-11.
+            ("gpt-6.3-astra", GPT_6_3_ASTRA),
+            ("gpt-6.3-astra[1m]", GPT_6_3_ASTRA),
+            ("gpt-6.3", GPT_6_3_ASTRA),
+            ("gpt-6.3-astra-20261211", GPT_6_3_ASTRA),
         ] {
             assert_eq!(
                 builtin_price(&normalize_model(model).to_ascii_lowercase()),

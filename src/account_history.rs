@@ -267,11 +267,6 @@ fn read_history(path: &Path) -> std::io::Result<VecDeque<AccountEvent>> {
 }
 
 fn write_history(path: &Path, events: &VecDeque<AccountEvent>) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     // UTF-8 labels and JSON escaping can exceed the replay byte limit even
     // with the row count bounded. Persist the newest complete suffix that
     // fits, so a successful write always remains readable on restart.
@@ -286,6 +281,28 @@ fn write_history(path: &Path, events: &VecDeque<AccountEvent>) -> std::io::Resul
         bytes += growth;
         rows.push(row);
     }
+    let mut out = Vec::with_capacity(bytes as usize);
+    out.push(b'[');
+    for (index, row) in rows.iter().rev().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(row);
+    }
+    out.push(b']');
+    write_private_atomic(path, &out)
+}
+
+/// Write `bytes` to `path` privately and atomically: a sibling `<ext>.tmp`
+/// created (and re-chmodded, in case a stale one was world-readable) 0600,
+/// flushed, then renamed over `path`. Shared by every daemon state file that
+/// must survive a crash mid-write (account history, session pins).
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let temporary = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -294,14 +311,7 @@ fn write_history(path: &Path, events: &VecDeque<AccountEvent>) -> std::io::Resul
         .mode(0o600)
         .open(&temporary)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(b"[")?;
-    for (index, row) in rows.iter().rev().enumerate() {
-        if index > 0 {
-            file.write_all(b",")?;
-        }
-        file.write_all(row)?;
-    }
-    file.write_all(b"]")?;
+    file.write_all(bytes)?;
     file.flush()?;
     std::fs::rename(temporary, path)
 }
